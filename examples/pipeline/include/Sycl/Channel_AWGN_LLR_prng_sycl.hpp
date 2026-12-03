@@ -13,7 +13,7 @@ namespace sp_sycl
 
 /**
  * AWGN channel handler backed by the hand-written Philox4x32-10 kernel
- * (src/sycl/Channel_AWGN_LLR_prng_sycl.cpp), the SYCL counterpart of Cuda_channel_prng.
+ * (src/sycl/Channel_AWGN_LLR_prng_sycl.cpp), the SYCL counterpart of sp_hip::Hip_channel_prng.
  *
  * The generator comes from include/Rng/Philox4x32.hpp, which is shared verbatim with the CUDA
  * and HIP backends -- so for identical (n, sigma, seed, counter) and the same launch geometry

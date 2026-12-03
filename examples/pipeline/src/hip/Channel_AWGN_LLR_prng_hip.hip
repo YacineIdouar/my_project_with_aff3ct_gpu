@@ -1,7 +1,8 @@
 /**
  * Channel_AWGN_LLR_prng_hip.hip
  * -----------------------------
- * HIP port of Channel_AWGN_LLR_prng_cuda.cu.
+ * HIP Philox AWGN channel, the reference kernel of the SYCL and Vulkan ports (its CUDA original,
+ * Channel_AWGN_LLR_prng_cuda.cu, was removed with --chn-api CUDA_PRNG, which never reached it).
  *
  * The generator is include/Rng/Philox4x32.hpp, included unchanged: it uses no vendor intrinsic
  * and no vendor vector type, so the port is exactly what is below -- index arithmetic, the

@@ -307,6 +307,9 @@ void sp_hip::Hip_decoder::ldpc_decoder_init_context()
 void
 sp_hip::Hip_decoder::ldpc_decoder_init(int K, int N)
 {
+	// the tables and the working buffers go on this handler's device, not on the thread's current one
+	CHECK_HIP(hipSetDevice(this->dev_id));
+
 	// Delegate all BG selection and Zc resolution to your helper.
 	// Throws std::invalid_argument on bad (K, N) — let it propagate.
 	g_bg = build_5G_base_graph(K, N);

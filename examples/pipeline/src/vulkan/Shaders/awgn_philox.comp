@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 /*
-Vulkan port of awgn_add_noise_philox in ../../cuda/Channel_AWGN_LLR_prng_cuda.cu.
+Vulkan port of awgn_add_noise_philox in ../../hip/Channel_AWGN_LLR_prng_hip.hip.
 
 The generator itself is shared with the CUDA path in spirit and line-for-line in code: this
 shader includes the GLSL transliteration of include/Rng/Philox4x32.hpp, so the index/counter/

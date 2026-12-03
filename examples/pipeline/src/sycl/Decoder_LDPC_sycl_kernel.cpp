@@ -34,6 +34,7 @@ dimension 1 non-degenerate.
 
 #include "Sycl/Decoder_LDPC_sycl_kernel.hpp"
 #include "Device/Sycl/Sycl_executor.hpp"
+#include "Device/Sycl/Sycl_dispatch.hpp"
 #include "Module/Decoder_gpu/ldpc_tables_bg1.hpp"
 #include "Module/Decoder_gpu/ldpc_tables_bg2.hpp"
 #include "Tools/Code/LDPC/Standard/5G/5G_base_graph.hpp"
@@ -355,39 +356,40 @@ sp_sycl::Sycl_decoder::ldpc_decode(
 	int* llr_bits_out,
 	spu::device_interface::GpuStream* stream)
 {
-	sycl::queue& native_stream = stream->cast<sycl::queue&>();
-
 	const uint32_t Zc = g_bg.Zc;
 	const uint32_t num_vns = g_bg.num_cols * Zc;
 	const uint32_t num_cns = g_bg.num_rows * Zc;
 
-	// --dec-profile / SPU_LDPC_PROFILE. Host side only, and deliberately so: a SYCL queue reports
-	// kernel times only if it was built with sycl::property::queue::enable_profiling, and the queue
-	// the task hands us was not (SyclStream's constructor in StreamPU asks for in_order and nothing
-	// else). SYCL_executor's answer is a second, profiling-enabled queue of its own -- but running
-	// the decode there would mean profiling a different execution than the one under test, so the
-	// device column is left empty for this backend instead (the accumulator is built with
-	// gpu_timed=false, and the report prints 'n/a').
+	// --dec-profile / SPU_LDPC_PROFILE. Host side only: the accumulator is built with gpu_timed=false and the report
+	// prints 'n/a' for the device column (dispatch_native measures the device time of the decode only when the task's
+	// queue profiles, SPU_SYCL_PROFILE_GPU=1).
 	const bool profiled = gpu_prof::enabled();
-	const auto enqueue_start = std::chrono::steady_clock::now();
+	std::chrono::steady_clock::time_point enqueue_start, enqueue_end;
 
-	clip_channel_kernel(native_stream, llr_in, this->context->llr_total_buffer, num_vns);
-
-	float const* llr_total = llr_in;
-
-	for (uint32_t iter = 0; iter < num_iter; ++iter)
+	// The kernels go through StreamPU's dispatch_native: in a fused SYCL run (consecutive SYCL tasks of a stage) they
+	// join the run's in-order queue with neither a flush nor a wait, in an asynchronous stage they go into the stage's
+	// queue unwaited, and otherwise StreamPU waits for them (they used to be submitted on the task's queue and waited
+	// for here, whatever the stage).
+	spu::sp_sycl::dispatch_native(stream, [&](sycl::queue& native_stream)
 	{
-		update_cn_kernel(native_stream, llr_total, this->context->llr_msg_buffer, Zc, g_bg.cn, g_bg.cn_degree, g_bg.cn_stride, g_bg.num_rows, iter == 0);
-		update_vn_kernel(native_stream, this->context->llr_msg_buffer, llr_in, this->context->llr_total_buffer, Zc, g_bg.vn, g_bg.vn_degree, g_bg.vn_stride, g_bg.num_cols, g_bg.num_rows);
-		llr_total = this->context->llr_total_buffer;
-	}
-	hard_decision_kernel(native_stream, llr_total, llr_bits_out, K);
+		enqueue_start = std::chrono::steady_clock::now();
 
-	// Closed before the wait, so it measures the submission of the whole decode and not how long
-	// the device took -- the same window the CUDA/HIP/Vulkan CPU column reports.
-	const auto enqueue_end = std::chrono::steady_clock::now();
+		clip_channel_kernel(native_stream, llr_in, this->context->llr_total_buffer, num_vns);
 
-	native_stream.wait();
+		float const* llr_total = llr_in;
+
+		for (uint32_t iter = 0; iter < num_iter; ++iter)
+		{
+			update_cn_kernel(native_stream, llr_total, this->context->llr_msg_buffer, Zc, g_bg.cn, g_bg.cn_degree, g_bg.cn_stride, g_bg.num_rows, iter == 0);
+			update_vn_kernel(native_stream, this->context->llr_msg_buffer, llr_in, this->context->llr_total_buffer, Zc, g_bg.vn, g_bg.vn_degree, g_bg.vn_stride, g_bg.num_cols, g_bg.num_rows);
+			llr_total = this->context->llr_total_buffer;
+		}
+		hard_decision_kernel(native_stream, llr_total, llr_bits_out, K);
+
+		// Closed before any wait, so it measures the submission of the whole decode and not how long the device
+		// took -- the same window the CUDA/HIP/Vulkan CPU column reports.
+		enqueue_end = std::chrono::steady_clock::now();
+	});
 
 	if (profiled)
 	{

@@ -1,5 +1,5 @@
 /*
-Vulkan port of Cuda_channel_prng (see src/cuda/Channel_AWGN_LLR_prng_cuda.cu).
+Vulkan port of sp_hip::Hip_channel_prng (see src/hip/Channel_AWGN_LLR_prng_hip.hip).
 
 The noise generator is the hand-written Philox4x32-10 of include/Rng/Philox4x32.hpp, ported to
 GLSL in Shaders/philox4x32.glsl and dispatched by Shaders/awgn_philox.comp. No library is

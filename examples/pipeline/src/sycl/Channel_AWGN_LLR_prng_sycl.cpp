@@ -1,5 +1,5 @@
 /*
-SYCL port of Channel_AWGN_LLR_prng_cuda.cu.
+SYCL port of src/hip/Channel_AWGN_LLR_prng_hip.hip.
 
 The generator is include/Rng/Philox4x32.hpp, included unchanged: it uses no vendor intrinsic and
 no vendor vector type, so the port is exactly what is below -- index arithmetic, the submit, and
@@ -21,6 +21,7 @@ subtlety: see the header comment of Decoder_LDPC_sycl_kernel.cpp for that case.)
 #include "Rng/Philox4x32.hpp"
 
 #include "Device/Sycl/Sycl_executor.hpp"
+#include "Device/Sycl/Sycl_dispatch.hpp"
 
 namespace
 {
@@ -70,8 +71,6 @@ sp_sycl::Sycl_channel_prng::add_noise(const float* d_x,
 {
 	if (n_samples <= 0) return;
 
-	sycl::queue& native_stream = stream->cast<sycl::queue&>();
-
 	const int active_threads = (n_samples + SAMPLES_PER_THREAD - 1) / SAMPLES_PER_THREAD;
 	const int groups         = groups_for(active_threads, THREADS_PER_GROUP);
 	const int global_size    = groups * THREADS_PER_GROUP;
@@ -91,13 +90,17 @@ sp_sycl::Sycl_channel_prng::add_noise(const float* d_x,
 	sycl::nd_range<1> ndr{ sycl::range<1>{ (size_t)global_size },
 	                       sycl::range<1>{ (size_t)THREADS_PER_GROUP } };
 
-	// --dec-profile / SPU_LDPC_PROFILE. Host side only: the queue the task hands us was not created
-	// with sycl::property::queue::enable_profiling, so it cannot report a kernel time, and running
-	// on SYCL_executor's separate profiling queue instead would measure a different execution than
-	// the one under test. The accumulator is built with gpu_timed=false and the report prints 'n/a'.
+	// --dec-profile / SPU_LDPC_PROFILE. Host side only: the accumulator is built with gpu_timed=false and the report
+	// prints 'n/a' for the device column.
 	const bool profiled = gpu_prof::enabled();
-	const auto enqueue_start = std::chrono::steady_clock::now();
+	std::chrono::steady_clock::time_point enqueue_start, enqueue_end;
 
+	// Through StreamPU's dispatch_native, as the decoder: in a fused SYCL run the kernel joins the run's queue unwaited,
+	// in an asynchronous stage the stage's queue, otherwise StreamPU waits for it. The counter is passed by value, so a
+	// pending kernel never reads a later one.
+	spu::sp_sycl::dispatch_native(stream, [&](sycl::queue& native_stream)
+	{
+	enqueue_start = std::chrono::steady_clock::now();
 	native_stream.submit([&](sycl::handler& h)
 	{
 		h.parallel_for(ndr, [=](sycl::nd_item<1> item)
@@ -118,11 +121,10 @@ sp_sycl::Sycl_channel_prng::add_noise(const float* d_x,
 		});
 	});
 
-	// Closed before the wait, so it measures the submission and not how long the device took -- the
+	// Closed before any wait, so it measures the submission and not how long the device took -- the
 	// same window the CUDA/HIP/Vulkan CPU column reports.
-	const auto enqueue_end = std::chrono::steady_clock::now();
-
-	native_stream.wait();
+	enqueue_end = std::chrono::steady_clock::now();
+	});
 
 	if (profiled)
 		this->prof.add(std::chrono::duration<float, std::micro>(enqueue_end - enqueue_start).count(), 0.f);

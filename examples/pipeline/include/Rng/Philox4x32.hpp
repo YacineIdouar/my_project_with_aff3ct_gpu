@@ -22,7 +22,7 @@
  *
  * A backend kernel therefore reduces to: compute a global index, call philox_awgn_noise4()
  * once, add the four samples to four inputs. See awgn_add_noise_philox in
- * src/cuda/Channel_AWGN_LLR_prng_cuda.cu for the reference kernel.
+ * src/hip/Channel_AWGN_LLR_prng_hip.hip for the reference kernel.
  *
  * Why counter-based
  * -----------------

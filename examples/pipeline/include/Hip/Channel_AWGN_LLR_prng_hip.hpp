@@ -18,7 +18,7 @@ namespace sp_hip
 
 /**
  * AWGN channel handler backed by the hand-written Philox4x32-10 kernel
- * (src/hip/Channel_AWGN_LLR_prng_hip.hip), the HIP counterpart of Cuda_channel_prng.
+ * (src/hip/Channel_AWGN_LLR_prng_hip.hip), the reference of the SYCL and Vulkan ones.
  *
  * The generator comes from include/Rng/Philox4x32.hpp, which is shared verbatim with the CUDA
  * and SYCL backends -- so for identical (n, sigma, seed, counter) and the same launch geometry

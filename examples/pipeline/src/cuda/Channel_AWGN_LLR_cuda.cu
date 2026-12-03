@@ -115,6 +115,9 @@ Cuda_channel::init_rand_state(int max_samples, int seed, int threads)
 	cudaSetDevice(dev_id);
     /* We need ceil(max_samples/2) threads */
     int n_states = (max_samples + 1) / 2;
+    /* Called again at every seeding and resize: the previous states are freed first (they leaked) */
+    if (d_states) CUDA_CHECK(cudaFree(d_states));
+    d_states = nullptr;
     CUDA_CHECK(cudaMalloc(&d_states,
                           (size_t)n_states * sizeof(curandStateXORWOW_t)));
     int blocks = (n_states + threads - 1) / threads;

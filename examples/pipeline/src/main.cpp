@@ -225,7 +225,7 @@ void init_utils(const params &p, const modules &m, utils &u)
         // ------------------------------------------------------------------------------------------------------------
         .add_stage(spu::tools::Pipeline_builder::Stage_builder() // ------------------------------------------- STAGE 1
             .add_first_task((*m.encoder)("encode")) //                                          first task of the stage
-            .add_last_task((*m.decoder)("decode_siho_gpu"))  //                                      last  task of the stage
+            .add_last_task((*m.decoder)("decode_siho"))     //                                      last  task of the stage
             .set_n_threads(8)) //          can run on a multiple threads (with replication)
         // ------------------------------------------------------------------------------------------------------------
         .configure_interstage_synchro(spu::tools::Pipeline_builder::Synchro_builder() // ---------- INTER-STAGE 1 <-> 2

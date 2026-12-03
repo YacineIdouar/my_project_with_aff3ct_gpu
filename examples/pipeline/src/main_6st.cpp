@@ -19,6 +19,7 @@
 #include "Module/Decoder_gpu/gpu_transfer_report.hpp"
 #include "Module/Channel/Channel_AWGN_LLR_gpu.hpp"
 #include "Module/Channel/Channel_AWGN_LLR_prng_gpu.hpp"
+#include "rt_options.hpp"
 #ifdef DECODER_CUDA // batched CUDA modules: all the frames of a firing in one launch
 #include "Module/Channel/Channel_AWGN_LLR_curand_batched.hpp"
 #include "Module/Decoder_gpu/Decoder_LDPC_BP_flooding_cuda_batched.hpp"
@@ -105,13 +106,13 @@ static spu::device_interface::compute_api str_to_compute_api(const std::string& 
 }
 
 // The channel module exists in three unrelated flavours: the AFF3CT factory one (CPU), the cuRAND
-// one declared in this example (CUDA), and Channel_AWGN_LLR_prng_gpu, whose
-// hand-written Philox4x32-10 generator is dispatched either through CUDA (CUDA_PRNG) or through
-// Vulkan (VULKAN_PRNG) -- one codelet per backend on a single task, exactly like the decoder, so
-// those two differ only by the compute_api set on the task. All flavours share their socket names,
-// and all the GPU ones share their task name, but the CPU one does not, so the choice has to be
-// carried around at bind time.
-enum class channel_impl { CPU, CUDA, CUDA_BATCHED, CUDA_PRNG, HIP_PRNG, HIP_BATCHED, SYCL_PRNG, VULKAN_PRNG, VULKAN_BATCHED };
+// one declared in this example (CUDA), and Channel_AWGN_LLR_prng_gpu, whose hand-written
+// Philox4x32-10 generator is dispatched through HIP (HIP_PRNG), SYCL (SYCL_PRNG) or Vulkan
+// (VULKAN_PRNG) -- one codelet per backend on a single task, exactly like the decoder, so those
+// differ only by the compute_api set on the task. All flavours share their socket names, and all
+// the GPU ones share their task name, but the CPU one does not, so the choice has to be carried
+// around at bind time.
+enum class channel_impl { CPU, CUDA, CUDA_BATCHED, HIP_PRNG, HIP_BATCHED, SYCL_PRNG, VULKAN_PRNG, VULKAN_BATCHED };
 
 static const char* channel_task_name(const channel_impl impl)
 {
@@ -119,10 +120,7 @@ static const char* channel_task_name(const channel_impl impl)
 }
 
 // Which of Channel_AWGN_LLR_prng_gpu's codelets to run. Only meaningful for the *_PRNG values;
-// the cuRAND module registers a CUDA codelet and nothing else.
-//
-// Note CUDA_PRNG no longer means "Philox on CUDA": that module's CUDA codelet runs cuRAND, the same
-// function --chn-api CUDA selects. The two spellings differ only in which module wraps it.
+// the cuRAND modules register a CUDA codelet and nothing else.
 static spu::device_interface::compute_api channel_compute_api(const channel_impl impl)
 {
     switch (impl)
@@ -143,7 +141,6 @@ static channel_impl str_to_channel_impl(const std::string& s, const char* opt)
     if (s == "CPU")            return channel_impl::CPU;
 #ifdef DECODER_CUDA
     if (s == "CUDA")           return channel_impl::CUDA;
-    if (s == "CUDA_PRNG")      return channel_impl::CUDA_PRNG;
     if (s == "CUDA_BATCHED")   return channel_impl::CUDA_BATCHED;
 #endif
 #ifdef DECODER_HIP
@@ -227,12 +224,12 @@ static void print_gpu_options_help()
               << compiled_decoder_apis() << "}  [" << default_decoder_api() << "]" << std::endl;
     std::cout << "  --chn-api <api>   Channel implementation, one of                          [CUDA]"
               << std::endl;
-    std::cout << "                    {CPU, CUDA, CUDA_BATCHED, CUDA_PRNG, HIP_PRNG, HIP_BATCHED," << std::endl;
+    std::cout << "                    {CPU, CUDA, CUDA_BATCHED, HIP_PRNG, HIP_BATCHED," << std::endl;
     std::cout << "                     SYCL_PRNG, VULKAN_PRNG, VULKAN_BATCHED}; CUDA_BATCHED"     << std::endl;
     std::cout << "                    runs cuRAND, HIP_BATCHED hipRAND, VULKAN_BATCHED the"        << std::endl;
     std::cout << "                    Philox generator, on all the frames of a firing in one"      << std::endl;
     std::cout << "                    launch"                                                      << std::endl;
-    std::cout << "                    CUDA and CUDA_PRNG both run cuRAND; HIP/SYCL/VULKAN_PRNG"  << std::endl;
+    std::cout << "                    CUDA runs cuRAND; HIP_PRNG, SYCL_PRNG and VULKAN_PRNG"  << std::endl;
     std::cout << "                    run the hand-written Philox4x32-10 generator"              << std::endl;
     std::cout << "  --pip-threads <list>  Threads per pipeline stage           [1,4,1,1,1,1]"
               << std::endl;
@@ -254,6 +251,8 @@ static void print_gpu_options_help()
               << std::endl;
     std::cout << "                    (with them, StreamPU keeps the GPU tasks synchronous and"     << std::endl;
     std::cout << "                    unfused: needed to measure SPU_GPU_ASYNC or SPU_GPU_FUSION)"  << std::endl;
+    std::cout << std::endl;
+    rt_options::print_help(std::cout);
     std::cout << std::endl;
 
     // These select *how* the work reaches the device rather than what runs, and they are set from
@@ -395,6 +394,7 @@ struct params
 
     bool dec_stage_copy = false; // --dec-stage-copy: copy adaptors around the decoder stage
     bool stats          = true;  // --no-stats: no per-task statistics (they keep the GPU tasks synchronous and unfused)
+    rt_options::Options rt;      // --rt-stats, --pace and StreamPU's GPU runtime switches (rt_options.hpp)
 
 #ifdef DECODER_VULKAN
     // SPU_LDPC_VULKAN_CHAIN: which of the two Vulkan decoder implementations decoders are built from.
@@ -437,7 +437,7 @@ struct modules
     std::unique_ptr<     module::Modem<>>        modem;
     // Exactly one of the three channels below is built (see --chn-api); 'channel' aliases it and
     // 'channel_task' names its single task, all flavours exposing the same CP/X_N/Y_N sockets.
-    // channel_gpu_prng serves both CUDA_PRNG and VULKAN_PRNG -- they differ only by the codelet
+    // channel_gpu_prng serves HIP_PRNG, SYCL_PRNG and VULKAN_PRNG -- they differ only by the codelet
     // the task is told to execute.
     std::unique_ptr<     module::Channel<>>                     channel_cpu;
 #ifdef DECODER_CUDA // cuRAND module, only built with CUDA (see Channel_AWGN_LLR_gpu.cpp)
@@ -451,6 +451,7 @@ struct modules
     std::unique_ptr<     tools ::Codec_SIHO<>>   codec;
                          module::Encoder<>*      encoder;
                     spu::module::Module*        decoder = nullptr; // the decoder built (see --dec-api)
+    std::unique_ptr<module::Decoder_LDPC_BP_flooding_gpu<float, int>> decoder_gpu; // per-frame GPU decoder: owns it
 #ifdef DECODER_CUDA // batched CUDA modules (--chn-api / --dec-api CUDA_BATCHED)
     std::unique_ptr<module::Channel_AWGN_LLR_curand_batched>       channel_gpu_batched;
     std::unique_ptr<module::Decoder_LDPC_BP_flooding_cuda_batched> decoder_gpu_batched;
@@ -495,6 +496,7 @@ int main(int argc, char** argv)
     std::cout << "#"                                                                << std::endl;
 
     params  p; init_params (argc, argv, p); // create and initialize the parameters from the command line with factories
+    rt_options::apply_runtime(p.rt);       // before the pipeline is built (transfer mode, async stages...)
     modules m; init_modules(p, m         ); // create and initialize the modules
 
     // sockets binding (connect the sockets of the tasks = fill the input sockets with the output sockets)
@@ -519,8 +521,16 @@ int main(int argc, char** argv)
 	if (p.chn_api != channel_impl::CPU)
 		(*m.channel)(m.channel_task).set_execution_device_info({channel_compute_api(p.chn_api), p.dev_id, p.platform_id}, true);
 	(*m.decoder)("decode_siho_gpu").set_execution_device_info({p.dec_api, p.dev_id, p.platform_id}, true);
+#ifdef DECODER_VULKAN
+	// The Vulkan codelet of the Philox channel writes its counter into a host-visible buffer that its previous dispatch
+	// reads (src/vulkan/Channel_AWGN_LLR_prng_vulkan.cpp). In an asynchronous stage (--gpu-async) that dispatch may
+	// still run: host feedback makes the task wait for it before the next call.
+	if (p.chn_api == channel_impl::VULKAN_PRNG)
+		m.channel->set_host_feedback(true);
+#endif
 
     utils u; init_utils(p, m, u); // create and initialize the utils
+    rt_options::apply(p.rt, *u.pipeline); // --rt-stats and --pace on the built pipeline
 
     // set the noise
     m.codec->set_noise(*u.noise);
@@ -562,6 +572,11 @@ int main(int argc, char** argv)
 
         // display the performance (BER and FER) for this SNR in the terminal
         u.terminal->final_report();
+
+        // the real-time statistics of this SNR point (--rt-stats, --pace), then a fresh count for the next one
+        rt_options::show(p.rt, *u.pipeline);
+        if (p.rt.rt_stats)
+            u.pipeline->reset_rt_stats();
 
         // reset the monitor error counters before moving on to the next SNR
         m.monitor->reset();
@@ -612,6 +627,7 @@ int main(int argc, char** argv)
     for (auto* dec : u.pipeline->get_modules<module::Decoder_LDPC_BP_flooding_vulkan_batched>())
         dec->dump_profiling(std::cout);
 #endif
+    rt_options::print_runtime(std::cout);
     std::cout << "#" << std::endl << "# End of the simulation" << std::endl;
 
     return 0;
@@ -666,6 +682,7 @@ void init_params(int argc, char** argv, params &p)
 
     p.dec_stage_copy = extract_flag(args, "--dec-stage-copy");
     p.stats          = !extract_flag(args, "--no-stats");
+    p.rt             = rt_options::extract(args);
 
     // No parsing for the dispatch mode, the decoder profiling or the Vulkan chain implementation:
     // all three are read from the environment where 'p' was initialised, and the environment is the
@@ -724,6 +741,7 @@ void init_params(int argc, char** argv, params &p)
     std::cout << "#    ** Decode profiling              = " << (p.dec_profile ? "on" : "off") << std::endl;
     std::cout << "#    ** GPU dispatch                  = " << gpu_dispatch::describe() << std::endl;
     std::cout << "#    ** GPU transfer                  = " << gpu_transfer::describe() << std::endl;
+    rt_options::print_params(p.rt, std::cout);
     std::cout << "#" << std::endl;
     cp.print_warnings();
 
@@ -809,7 +827,10 @@ void init_modules(const params &p, modules &m)
     }
     else
 #endif
-    m.decoder = new aff3ct::module::Decoder_LDPC_BP_flooding_gpu<float, int>(p.codec.get()->K, p.codec->enc.get()->N_cw, p.puncturer.get()->N, p.dec_n_ite, p.dev_id, p.platform_id);
+    {
+        m.decoder_gpu.reset(new aff3ct::module::Decoder_LDPC_BP_flooding_gpu<float, int>(p.codec.get()->K, p.codec->enc.get()->N_cw, p.puncturer.get()->N, p.dec_n_ite, p.dev_id, p.platform_id));
+        m.decoder = m.decoder_gpu.get();
+    }
 	//m.decoder = &m.codec->get_decoder_siho();
 	// Building the puncturer
 	std::vector<bool> pct_pattern;

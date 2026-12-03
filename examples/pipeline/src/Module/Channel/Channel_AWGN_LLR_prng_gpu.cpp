@@ -33,29 +33,8 @@ Channel_AWGN_LLR_prng_gpu<R>
 	auto p1s_X_N = this->template create_socket_in <R    >(p1, "X_N", this->N);
 	auto p1s_Y_N = this->template create_socket_out<R    >(p1, "Y_N", this->N);
 
-	// One codelet per compiled backend on the same task, as Decoder_LDPC_BP_flooding_gpu does:
+	// One codelet per compiled backend on the same task (HIP, SYCL, Vulkan), as Decoder_LDPC_BP_flooding_gpu does:
 	// the caller selects one with set_execution_device_info() (see --chn-api).
-#ifdef DECODER_CUDA
-	size_t p1_cuda_stream = this->create_gpu_stream(p1, spu::device_interface::compute_api::CUDA, this->dev_id, this->platform_id);
-	// cuRAND rather than the Philox handler the other backends use: --chn-api CUDA and CUDA_PRNG run
-	// the same function. init_rand_state() allocates one RNG state per pair of samples and seeds it,
-	// which is the step the counter-based backends do not have.
-	this->cuda_handler = new Cuda_channel(this->dev_id);
-	this->cuda_handler->init_rand_state((int)this->total_size, this->seed);
-
-	this->register_codelet(p1, [p1s_CP, p1s_X_N, p1s_Y_N, p1_cuda_stream](Module &m, spu::runtime::Task &t, const size_t frame_id) -> int
-	{
-		auto &chn = static_cast<Channel_AWGN_LLR_prng_gpu<R>&>(m);
-
-		chn.cuda_handler->add_noise(static_cast<const float*>(t[p1s_X_N ].get_dataptr()),
-		                            static_cast<float*>(t[p1s_Y_N].get_dataptr()),
-		                            chn.total_size,
-		                            *static_cast<const float*>(t[p1s_CP].get_dataptr()),
-		                             t.get_gpu_stream(p1_cuda_stream));
-
-		return spu::runtime::status_t::SUCCESS;
-	}, spu::device_interface::compute_api::CUDA);
-#endif
 #ifdef DECODER_HIP
 	size_t p1_hip_stream = this->create_gpu_stream(p1, spu::device_interface::compute_api::HIP, this->dev_id, this->platform_id);
 	this->hip_handler = new sp_hip::Hip_channel_prng(this->dev_id);
@@ -129,12 +108,6 @@ Channel_AWGN_LLR_prng_gpu<R>* Channel_AWGN_LLR_prng_gpu<R>
 	// Interface_set_seed loop), which is what keeps the replicas' noise streams independent. Until
 	// that runs the replicas would all draw the same sub-streams, so nothing may decode between
 	// clone() and the seeding loop.
-#ifdef DECODER_CUDA
-	// Its own state buffer too, not just its own handler: two replicas drawing from one cuRAND state
-	// array would race on it.
-	m->cuda_handler = new Cuda_channel(m->dev_id);
-	m->cuda_handler->init_rand_state((int)m->total_size, m->seed);
-#endif
 #ifdef DECODER_HIP
 	m->hip_handler = new sp_hip::Hip_channel_prng(m->dev_id);
 	m->hip_handler->set_seed(m->seed);
@@ -165,11 +138,6 @@ void Channel_AWGN_LLR_prng_gpu<R>
 	this->seed = seed;
 	// Every compiled handler is re-keyed: which one actually runs is decided independently, by
 	// the execution device info set on the task.
-#ifdef DECODER_CUDA
-	// cuRAND has no cheap re-key: seeding means re-running the initialisation kernel over the state
-	// buffer, which is what init_rand_state() does.
-	this->cuda_handler->init_rand_state((int)this->total_size, this->seed);
-#endif
 #ifdef DECODER_HIP
 	this->hip_handler->set_seed((unsigned long long)seed);
 #endif
@@ -203,12 +171,7 @@ void Channel_AWGN_LLR_prng_gpu<R>
 
 		this->total_size = this->N * n_frames;
 
-		// The counter-based backends have no device-side state to resize. cuRAND does: its state
-		// buffer holds one entry per pair of samples, so it has to be re-allocated for the new
-		// sample count or the kernel would index past the end of it.
-#ifdef DECODER_CUDA
-		this->cuda_handler->init_rand_state((int)this->total_size, this->seed);
-#endif
+		// The counter-based generators have no device-side state to resize.
 	}
 }
 

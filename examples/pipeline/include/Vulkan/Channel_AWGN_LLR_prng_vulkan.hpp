@@ -11,7 +11,7 @@ namespace sp_vulkan
 
 /**
  * AWGN channel handler backed by the hand-written Philox4x32-10 shader
- * (src/vulkan/Shaders/awgn_philox.comp), the Vulkan counterpart of Cuda_channel_prng.
+ * (src/vulkan/Shaders/awgn_philox.comp), the Vulkan counterpart of sp_hip::Hip_channel_prng.
  *
  * Same contract as the CUDA one, and for good reason: both dispatch the same generator with
  * the same index/counter layout, so for identical (n, sigma, seed, counter) the two backends
