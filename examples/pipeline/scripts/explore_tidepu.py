@@ -11,11 +11,11 @@ For one API (CUDA, HIP, SYCL or VULKAN), runs pipeline_6st on every combination 
   - replicas of GPU stage  threads of the decoder stage (stage 4, or the stages of --replicated-stages), from
                            --min-replicas to --max-replicas by --replicas-step (or doubling); the other
                            stages keep the counts of --pip-threads
-  - GPU fusion             SPU_GPU_FUSION            on | off
   - dispatch mode          SPU_GPU_DISPATCH_MODE     cached | one_shot  (n/a when no task runs on CUDA,
                                                      HIP or Vulkan: SYCL has no cached path)
   - asynchronous stages    SPU_GPU_ASYNC             off | on
-The wait mode is not swept: every run waits for the GPU in poll mode (SPU_GPU_WAIT=poll).
+Fusion and the wait mode are not swept: every run has the GPU fusion off (SPU_GPU_FUSION=0) and waits for
+the GPU in poll mode (SPU_GPU_WAIT=poll).
 
 Every run simulates the Eb/N0 points from --snr-min to --snr-max, --snr-step apart. Each point ends after
 --max-fe frame errors or --max-fra frames (AFF3CT's -e and -n). A run never lasts more than --max-time
@@ -23,8 +23,8 @@ seconds (60 by default): it then gets one SIGINT, which StreamPU turns into a cl
 report and RT statistics of the current point), and the points left are not simulated. Without --max-fe
 and --max-fra, a run lasts --max-time and simulates a single SNR point.
 
-A first short run per chain (a few frames) checks that the binary runs with it, and which wait modes its
-StreamPU knows.
+A first short run per chain (a few frames) checks that the binary runs with it, with the fusion off and the
+poll wait.
 
 Each switch is set through its environment variable. The SPU_GPU_* and SPU_*_DISPATCH_MODE variables of
 the caller's environment are removed first, so a run never inherits a setting. The '# GPU runtime:' line
@@ -100,13 +100,13 @@ FEATURES = ("fusion", "dispatch", "async", "wait")
 SETTINGS = ("variant",) + FEATURES  # what the summary compares at each point
 CHOICES = {
     "variant": VARIANTS,
-    "fusion": ("on", "off"),
+    "fusion": ("off",),  # one value: not swept, no option
     "dispatch": ("cached", "one_shot"),
     "async": ("off", "on"),
     "wait": ("poll",),  # one value: not swept, no option
 }
-# The reference of the summary: the per-frame modules with StreamPU's own defaults (and the poll wait).
-DEFAULTS = {"variant": "nonbatched", "fusion": "on", "dispatch": "cached", "async": "off", "wait": "poll"}
+# The reference of the summary: the per-frame modules with StreamPU's own defaults (but no fusion, and the poll wait).
+DEFAULTS = {"variant": "nonbatched", "fusion": "off", "dispatch": "cached", "async": "off", "wait": "poll"}
 PROBE_FRAMES = 64  # frames per SNR point of the first short run (-n)
 
 CLEARED_ENV = ("SPU_GPU_FUSION", "SPU_GPU_ASYNC", "SPU_GPU_WAIT", "SPU_GPU_DISPATCH_MODE",
@@ -227,8 +227,8 @@ def parse_args(argv):
                    "replicated stage(s) is replaced by the swept replica count. Stages: "
                    + ", ".join(f"{i} {n}" for i, n in enumerate(STAGE_NAMES)) + " [1,4,1,1,x,1]")
 
-    g = p.add_argument_group("TidePU switches (comma-separated subsets; all values by default; the wait mode is "
-                             "always poll)")
+    g = p.add_argument_group("TidePU switches (comma-separated subsets; all values by default; the fusion is "
+                             "always off and the wait mode always poll)")
     for name in FEATURES:
         if len(CHOICES[name]) > 1:
             g.add_argument(f"--{name}", dest=f"feat_{name}", type=comma_choices(name), default=None,
@@ -262,8 +262,7 @@ def parse_args(argv):
     g.add_argument("--rt-skip", type=int, default=100, help="warm-up firings per stage thread left out of the RT "
                    "statistics [%(default)s]")
     g.add_argument("--task-stats", action="store_true", help="keep the per-task statistics (no --no-stats). "
-                   "They take the tasks out of the fused runs and the asynchronous stages: fusion and async "
-                   "then change nothing")
+                   "They take the tasks out of the asynchronous stages: async then changes nothing")
 
     g = p.add_argument_group("files")
     g.add_argument("--bin", type=Path, help="pipeline_6st binary [first of build, build-generic, build_tidepu]")
@@ -494,10 +493,10 @@ def run_one(a, cmd, env_delta, base_env, log_path, cwd):
 
 
 def probe(a, binary, dec_api, chn_api, base_env, log_path, cwd):
-    """A short run: does the binary run with these APIs, and apply the wait mode? Returns the run's time."""
+    """A short run: does the binary run with these APIs, with no fusion and the poll wait? Returns its time."""
     cmd = build_command(a, binary, dec_api, chn_api, a.K_min, a.frames_min, stage_threads(a, a.min_replicas),
                         max_fra=PROBE_FRAMES)
-    env_delta = feature_env({"fusion": "on", "dispatch": "n/a", "async": "off", "wait": "poll"})
+    env_delta = feature_env({"fusion": "off", "dispatch": "n/a", "async": "off", "wait": "poll"})
     rc, stopped, wall, text = run_one(a, cmd, env_delta, base_env, log_path, cwd)
     m = RUNTIME_RE.search(text)
     if rc != 0 or stopped is not None or m is None:
@@ -505,6 +504,9 @@ def probe(a, binary, dec_api, chn_api, base_env, log_path, cwd):
                else "no '# GPU runtime:' line")
         tail = "\n".join(text.splitlines()[-15:])
         sys.exit(f"(EE) the first short run failed ({why}), see {log_path}:\n{tail}")
+    if m.group(1) != "off":
+        sys.exit(f"(EE) the first short run had the fusion '{m.group(1)}', not 'off': the StreamPU of this binary "
+                 f"does not read SPU_GPU_FUSION=0, see {log_path}")
     if m.group(3) != "poll":
         sys.exit(f"(EE) the first short run waited in '{m.group(3)}' mode, not 'poll': the StreamPU of this binary "
                  f"does not read SPU_GPU_WAIT=poll, see {log_path}")
@@ -629,7 +631,7 @@ def summarize(csv_path):
     defaults = dict(DEFAULTS)
     if all(k[npt + SETTINGS.index("dispatch")] == "n/a" for k in thr):
         defaults["dispatch"] = "n/a"
-    for i, name in enumerate(SETTINGS):  # a reference value not swept (e.g. --fusion off): the first one swept
+    for i, name in enumerate(SETTINGS):  # a reference value not swept (e.g. --async on): the first one swept
         present = {k[npt + i] for k in thr}
         if defaults[name] not in present:
             defaults[name] = min(present, key=lambda v: CHOICES[name].index(v) if v in CHOICES[name] else -1)
@@ -645,7 +647,7 @@ def summarize(csv_path):
     out.append("")
     out.append("Throughput (SIM_THR, Mb/s, median over the repeats) and end-to-end P99 latency per point.")
     out.append("Combinations read chain/fusion/dispatch/async/wait. 'default' is the reference: the "
-               f"{defaults['variant']} chain with StreamPU's defaults, " + combo_str(default))
+               f"{defaults['variant']} chain, " + combo_str(default))
     out.append("")
     head = (f"{'K':>5} {'frames':>6} {'repl':>4} {'Eb/N0':>6} | {'best throughput':<{w}} {'Mb/s':>9} {'default':>9} "
             f"{'gain':>6} | {'lowest E2E P99':<{w}} {'P99 (us)':>10} {'default':>10}")
@@ -809,7 +811,7 @@ def main():
               + ("  (no CUDA, HIP or Vulkan task)" if name == "dispatch" and not dispatch_applies else ""))
     print("# end         : " + (f"an SNR point after {criteria}; a run after {a.max_time:g} s at most" if criteria
                                else f"a run after {a.max_time:g} s"))
-    print("# statistics  : " + ("per-task ON (fusion and async have no effect)" if a.task_stats else "per-task off")
+    print("# statistics  : " + ("per-task ON (async has no effect)" if a.task_stats else "per-task off")
           + (", RT off" if a.no_rt_stats else f", RT on (skip {a.rt_skip})"))
     print(f"# first run   : {probe_note}")
     if dropped:
