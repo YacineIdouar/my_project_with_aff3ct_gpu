@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Explore TidePU's GPU runtime switches on the 6-stage pipeline (pipeline_6st).
 
-For one API, runs pipeline_6st on every combination of:
+For one API (CUDA, HIP, SYCL or VULKAN), runs pipeline_6st on every combination of:
+  - chain                  the channel and decoder modules of the API, per --variants: nonbatched (CUDA:
+                           --chn-api CUDA --dec-api CUDA), batched (CUDA_BATCHED for both) and, on request,
+                           loop (--dec-api CUDA_LOOP with the batched channel). SYCL has nonbatched only
+  - information bits      K, from --K-min to --K-max by --K-step (or doubling); the code is the 5G LDPC at rate 1/2
+                           (N = 2K), decoded with BP flooding (OMS)
   - frames per firing      --n-frames, from --frames-min to --frames-max (doubling, or --frames-step)
   - replicas of GPU stage  threads of the decoder stage (stage 4, or the stages of --replicated-stages), from
-                           --min-replicas to --max-replicas; the other stages keep the counts of --pip-threads
+                           --min-replicas to --max-replicas by --replicas-step (or doubling); the other
+                           stages keep the counts of --pip-threads
   - GPU fusion             SPU_GPU_FUSION            on | off
   - dispatch mode          SPU_GPU_DISPATCH_MODE     cached | one_shot  (n/a when no task runs on CUDA,
                                                      HIP or Vulkan: SYCL has no cached path)
@@ -18,7 +24,7 @@ seconds (60 by default): it then gets one SIGINT, which StreamPU turns into a cl
 report and RT statistics of the current point), and the points left are not simulated. Without --max-fe
 and --max-fra, a run lasts --max-time and simulates a single SNR point.
 
-A first short run (a few frames) checks that the binary runs with these APIs, and which wait modes its
+A first short run per chain (a few frames) checks that the binary runs with it, and which wait modes its
 StreamPU knows.
 
 Each switch is set through its environment variable. The SPU_GPU_* and SPU_*_DISPATCH_MODE variables of
@@ -28,18 +34,21 @@ and the dispatch line that the binary prints are checked against the requested s
 Output, in --out:
   results.csv   one row per run and SNR point: settings, status, throughput (SIM_THR), BER/FER, latencies
   logs/*.log    the full output of each run, headed by the exact command (environment included)
-  summary.txt   best combination per (frames, replicas, Eb/N0) point, the effect of each switch, top 10
+  summary.txt   best chain and switches per (K, frames, replicas, Eb/N0) point, the effect of the chain and
+                of each switch, top 10
 Status of a row: ok; timeout (the point reached neither --max-fe nor --max-fra within --max-time, or was
 not reached); mismatch (the binary did not apply a setting); exit N or signal X (the binary failed); hang
 (still running --grace seconds after the SIGINT, then killed).
 
 Examples:
-  scripts/explore_tidepu.py --api CUDA_BATCHED --frames-min 1 --frames-max 64 --max-replicas 4 --max-time 15
-  scripts/explore_tidepu.py --api CUDA_BATCHED --frames-min 8 --frames-max 32 --max-replicas 3 \\
-      --pip-threads 1,6,1,2,x,1 --snr-min 1 --snr-max 3.01 --snr-step 0.5 --max-fe 500 --max-fra 100000
-  scripts/explore_tidepu.py --api VULKAN_BATCHED --frames-min 4 --frames-max 32 --max-replicas 2 \\
+  scripts/explore_tidepu.py --api CUDA --K-min 1000 --K-max 8000 --K-step 1000 \\
+      --frames-min 1 --frames-max 64 --max-replicas 4 --max-time 15
+  scripts/explore_tidepu.py --api CUDA --variants batched,loop --K-min 2000 --K-max 8448 --K-step 2000 \\
+      --frames-min 8 --frames-max 32 --max-replicas 3 --pip-threads 1,6,1,2,x,1 \\
+      --snr-min 1 --snr-max 3.01 --snr-step 0.5 --max-fe 500 --max-fra 100000
+  scripts/explore_tidepu.py --api VULKAN --frames-min 4 --frames-max 32 --max-replicas 2 \\
       --wait block,poll -- --dev-id 1
-  scripts/explore_tidepu.py --summary-only --out tidepu_explore/CUDA_BATCHED_20261214-101500
+  scripts/explore_tidepu.py --summary-only --out tidepu_explore/CUDA_20261214-101500
 
 Arguments after '--' go to pipeline_6st as they are (e.g. --dev-id, --plt-id, --gpu-transfer copy).
 """
@@ -70,38 +79,48 @@ STAGE_NAMES = ("generate", "encode -> modulate", "add_noise", "demodulate -> dep
                "check_errors + send_count")
 CHN_STAGE, DEC_STAGE = 2, 4
 
-# --api -> (--dec-api, --chn-api): the channel of the same backend; the *_LOOP decoders take the batched channel.
-API_PAIRS = {
-    "CUDA": ("CUDA", "CUDA"),
-    "CUDA_BATCHED": ("CUDA_BATCHED", "CUDA_BATCHED"),
-    "CUDA_LOOP": ("CUDA_LOOP", "CUDA_BATCHED"),
-    "HIP": ("HIP", "HIP_PRNG"),
-    "HIP_BATCHED": ("HIP_BATCHED", "HIP_BATCHED"),
-    "HIP_LOOP": ("HIP_LOOP", "HIP_BATCHED"),
-    "SYCL": ("SYCL", "SYCL_PRNG"),
-    "VULKAN": ("VULKAN", "VULKAN_PRNG"),
-    "VULKAN_BATCHED": ("VULKAN_BATCHED", "VULKAN_BATCHED"),
-    "VULKAN_LOOP": ("VULKAN_LOOP", "VULKAN_BATCHED"),
+# --api -> its chains, per variant: (--dec-api, --chn-api). A chain keeps the channel and the decoder on the same
+# kind of module; the *_LOOP decoders (the batched module with frame-loop kernels) take the batched channel. SYCL
+# has no batched modules.
+CHAINS = {
+    "CUDA": {"nonbatched": ("CUDA", "CUDA"), "batched": ("CUDA_BATCHED", "CUDA_BATCHED"),
+             "loop": ("CUDA_LOOP", "CUDA_BATCHED")},
+    "HIP": {"nonbatched": ("HIP", "HIP_PRNG"), "batched": ("HIP_BATCHED", "HIP_BATCHED"),
+            "loop": ("HIP_LOOP", "HIP_BATCHED")},
+    "SYCL": {"nonbatched": ("SYCL", "SYCL_PRNG")},
+    "VULKAN": {"nonbatched": ("VULKAN", "VULKAN_PRNG"), "batched": ("VULKAN_BATCHED", "VULKAN_BATCHED"),
+               "loop": ("VULKAN_LOOP", "VULKAN_BATCHED")},
 }
+VARIANTS = ("nonbatched", "batched", "loop")
+DEFAULT_VARIANTS = ["nonbatched", "batched"]
 CHN_APIS = ("CPU", "CUDA", "CUDA_BATCHED", "HIP_PRNG", "HIP_BATCHED", "SYCL_PRNG", "VULKAN_PRNG", "VULKAN_BATCHED")
 DISPATCH_BACKENDS = {"CUDA", "HIP", "VULKAN"}  # the backends with a cached path (Device_interface.hpp)
 
 FEATURES = ("fusion", "dispatch", "async", "wait")
+SETTINGS = ("variant",) + FEATURES  # what the summary compares at each point
 CHOICES = {
+    "variant": VARIANTS,
     "fusion": ("on", "off"),
     "dispatch": ("cached", "one_shot"),
     "async": ("off", "on"),
     "wait": ("spin", "block", "poll"),
 }
-# StreamPU's own defaults. The wait mode is 'block' in the StreamPU versions that have no 'spin'.
-DEFAULTS = {"fusion": "on", "dispatch": "cached", "async": "off", "wait": "spin"}
+# The reference of the summary: the per-frame modules with StreamPU's own defaults. The wait mode is 'block' in the
+# StreamPU versions that have no 'spin'.
+DEFAULTS = {"variant": "nonbatched", "fusion": "on", "dispatch": "cached", "async": "off", "wait": "spin"}
 PROBE_FRAMES = 64  # frames per SNR point of the first short run (-n)
 
 CLEARED_ENV = ("SPU_GPU_FUSION", "SPU_GPU_ASYNC", "SPU_GPU_WAIT", "SPU_GPU_DISPATCH_MODE",
                "SPU_CUDA_DISPATCH_MODE", "SPU_HIP_DISPATCH_MODE", "SPU_VULKAN_DISPATCH_MODE")
 NO_FE_LIMIT = "2000000000"  # -e must be > 0: large enough that the error count never ends a point
 
-FIELDS = ["run_id", "repeat", "api", "dec_api", "chn_api", "n_frames", "replicas", "pip_threads",
+K_LIMITS = (12, 8448)  # what AFF3CT's 5G base graphs accept (Tools/Code/LDPC/Standard/5G/5G_base_graph.cpp)
+# The lifting sizes Zc of the 5G standard, one row per index list (same file)
+Z_LIST = ((2, 4, 8, 16, 32, 64, 128, 256), (3, 6, 12, 24, 48, 96, 192, 384), (5, 10, 20, 40, 80, 160, 320),
+          (7, 14, 28, 56, 112, 224), (9, 18, 36, 72, 144, 288), (11, 22, 44, 88, 176, 352), (13, 26, 52, 104, 208),
+          (15, 30, 60, 120, 240))
+
+FIELDS = ["run_id", "repeat", "api", "variant", "dec_api", "chn_api", "K", "N", "n_frames", "replicas", "pip_threads",
           "fusion", "dispatch", "async", "wait", "ebn0", "status", "exit_code", "wall_s",
           "fra", "be", "fe", "ber", "fer", "sim_thr_mbps",
           "e2e_avg_us", "e2e_p50_us", "e2e_p99_us", "e2e_p999_us", "e2e_max_us", "e2e_thr_fps",
@@ -179,18 +198,28 @@ def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 
     g = p.add_argument_group("sweep")
-    g.add_argument("--api", type=str.upper, choices=sorted(API_PAIRS),
-                   help="decoder API; the channel is the one of the same backend (see --chn-api)")
-    g.add_argument("--chn-api", type=str.upper, choices=CHN_APIS, help="channel implementation, instead of the "
-                   "one that goes with --api (e.g. CPU)")
-    g.add_argument("--frames-min", type=positive(int), help="smallest --n-frames (frames per firing)")
-    g.add_argument("--frames-max", type=positive(int), help="largest --n-frames")
-    g.add_argument("--frames-step", type=int, default=0, help="linear step between frame counts; 0 doubles them "
+    g.add_argument("--api", type=str.upper, choices=sorted(CHAINS),
+                   help="GPU API: each chain of --variants runs on it (CUDA: CUDA and CUDA_BATCHED)")
+    g.add_argument("--variants", type=comma_choices("variant"), metavar=",".join(VARIANTS),
+                   help="chains to test: nonbatched (the per-frame modules), batched (the *_BATCHED modules), "
+                   "loop (the *_LOOP decoder with the batched channel) [nonbatched,batched]")
+    g.add_argument("--chn-api", type=str.upper, choices=CHN_APIS, help="channel implementation for every chain, "
+                   "instead of the one of the chain (e.g. CPU)")
+    g.add_argument("--K-min", "--k-min", dest="K_min", type=positive(int), default=4000, help="smallest number of information "
+                   f"bits; N = 2K (rate 1/2), K in [{K_LIMITS[0]}, {K_LIMITS[1]}] [%(default)s]")
+    g.add_argument("--K-max", "--k-max", dest="K_max", type=positive(int), help="largest K [--K-min]")
+    g.add_argument("--K-step", "--k-step", dest="K_step", type=int, help="step between two K, needed when --K-max > --K-min; "
+                   "0 doubles them (min, 2*min, 4*min, ..., max); --K-max is always in the sweep")
+    g.add_argument("--frames-min", "--frame-min", dest="frames_min", type=positive(int), help="smallest --n-frames (frames per firing)")
+    g.add_argument("--frames-max", "--frame-max", dest="frames_max", type=positive(int), help="largest --n-frames")
+    g.add_argument("--frames-step", "--frame-step", dest="frames_step", type=int, default=0, help="linear step between frame counts; 0 doubles them "
                    "(min, 2*min, 4*min, ..., max) [%(default)s]")
     g.add_argument("--max-replicas", type=positive(int), help="largest number of threads (replicas) of the GPU "
                    "stage")
     g.add_argument("--min-replicas", type=positive(int), default=1, help="smallest number of replicas "
                    "[%(default)s]")
+    g.add_argument("--replicas-step", type=int, default=1, help="step between replica counts; 0 doubles them "
+                   "(min, 2*min, 4*min, ..., max); --max-replicas is always in the sweep [%(default)s]")
     g.add_argument("--replicated-stages", type=stage_list, default=[DEC_STAGE],
                    help="stages that get the replica count, e.g. 2,4 for the channel and the decoder "
                    "[4: decode_siho_gpu]")
@@ -224,9 +253,7 @@ def parse_args(argv):
     g.add_argument("--seed", type=int, default=0, help="seed of --shuffle [%(default)s]")
     g.add_argument("--pause", type=float, default=1., help="seconds between two runs [%(default)s]")
 
-    g = p.add_argument_group("code (5G LDPC, BP flooding, OMS)")
-    g.add_argument("-K", type=positive(int), default=4000, help="information bits [%(default)s]")
-    g.add_argument("-N", type=positive(int), default=8000, help="codeword bits [%(default)s]")
+    g = p.add_argument_group("decoder (BP flooding, OMS)")
     g.add_argument("--dec-ite", type=positive(int), default=10, help="decoder iterations [%(default)s]")
 
     g = p.add_argument_group("measurements")
@@ -256,12 +283,22 @@ def parse_args(argv):
     for opt in ("api", "frames_min", "frames_max", "max_replicas"):
         if getattr(a, opt) is None:
             p.error(f"--{opt.replace('_', '-')} is required")
+    if a.K_max is None:
+        a.K_max = a.K_min
+    if not K_LIMITS[0] <= a.K_min <= a.K_max <= K_LIMITS[1]:
+        p.error(f"expects {K_LIMITS[0]} <= --K-min <= --K-max <= {K_LIMITS[1]} (5G LDPC)")
+    if a.K_max > a.K_min and a.K_step is None:
+        p.error("--K-step is needed when --K-max > --K-min (0 doubles K)")
+    if a.K_step is not None and a.K_step < 0:
+        p.error("--K-step must be >= 0")
     if a.frames_max < a.frames_min:
         p.error("expects --frames-min <= --frames-max")
     if a.frames_step < 0:
         p.error("--frames-step must be >= 0")
     if a.max_replicas < a.min_replicas:
         p.error("expects --min-replicas <= --max-replicas")
+    if a.replicas_step < 0:
+        p.error("--replicas-step must be >= 0")
     missing = [i for i, n in enumerate(a.pip_threads) if n is None and i not in a.replicated_stages]
     if missing:
         p.error(f"--pip-threads: 'x' at stage(s) {', '.join(map(str, missing))}, which are not in "
@@ -293,7 +330,25 @@ def snr_points(lo, hi, step):
     return points
 
 
-def frame_counts(lo, hi, step):
+def g_matrix(K):
+    """The generator matrix that AFF3CT's LDPC_5G encoder loads for K at rate 1/2:
+    conf/enc/LDPC/5G/NR_<base graph>_<index list>_<Zc>.txt (same choice as build_5G_base_graph()). A missing
+    file makes the binary crash (SIGSEGV), hence the check before the sweep."""
+    R = f32(K) / f32(2 * K)
+    if K <= 292 or (K <= 3824 and R <= 0.67) or R <= 0.25:
+        bg, Kb = 2, (10 if K > 640 else 8 if K > 192 else 6)
+    else:
+        bg, Kb = 1, 22
+    best = None  # (Kb * Zc, index list, Zc): the smallest Kb * Zc >= K, the first one on a tie
+    for i, row in enumerate(Z_LIST):
+        for z in row:
+            if Kb * z >= K and (best is None or Kb * z < best[0]):
+                best = (Kb * z, i, z)
+    return f"NR_{bg}_{best[1]}_{best[2]}.txt"
+
+
+def sweep_values(lo, hi, step):
+    """lo, lo+step, ..., and hi; with step 0: lo, 2*lo, 4*lo, ..., and hi."""
     values = []
     v = lo
     while v <= hi:
@@ -311,10 +366,9 @@ def stage_threads(a, replicas):
     return threads
 
 
-def threads_label(a, replicas):
-    """e.g. '1,4,1,1,[1-4],1'."""
-    span = f"[{replicas[0]}-{replicas[-1]}]" if len(replicas) > 1 else str(replicas[0])
-    return ",".join(span if i in a.replicated_stages else str(n) for i, n in enumerate(a.pip_threads))
+def threads_label(a):
+    """e.g. '1,4,1,1,R,1': R where the replica count goes."""
+    return ",".join("R" if i in a.replicated_stages else str(n) for i, n in enumerate(a.pip_threads))
 
 
 def backend(api):
@@ -355,10 +409,10 @@ def feature_env(combo):
     return env
 
 
-def build_command(a, binary, dec_api, chn_api, n_frames, threads, max_fra=None):
+def build_command(a, binary, dec_api, chn_api, K, n_frames, threads, max_fra=None):
     max_fra = a.max_fra if max_fra is None else max_fra
     cmd = [str(binary),
-           "-K", str(a.K), "-N", str(a.N),
+           "-K", str(K), "-N", str(2 * K),  # rate 1/2
            "--enc-type", "LDPC_5G", "--dec-type", "BP_FLOODING", "--dec-implem", "OMS", "--dec-off", "0.5",
            "--dec-ite", str(a.dec_ite),
            "--dec-api", dec_api, "--chn-api", chn_api,
@@ -379,15 +433,15 @@ def shell_line(cmd, env_delta):
     return " ".join(f"{k}={shlex.quote(v)}" for k, v in env_delta.items()) + " " + shlex.join(cmd)
 
 
-def run_id(repeat, n_frames, replicas, combo):
-    return (f"r{repeat}_nf{n_frames}_rep{replicas}_fusion-{combo['fusion']}_dispatch-{combo['dispatch']}"
-            f"_async-{combo['async']}_wait-{combo['wait']}")
+def run_id(repeat, variant, K, n_frames, replicas, combo):
+    return (f"r{repeat}_{variant}_K{K}_nf{n_frames}_rep{replicas}_fusion-{combo['fusion']}"
+            f"_dispatch-{combo['dispatch']}_async-{combo['async']}_wait-{combo['wait']}")
 
 
-def fixed_settings(a, binary, dec_api, chn_api):
+def fixed_settings(a, binary):
     """What stays the same over the sweep: a --resume must not mix runs made with other values."""
-    return {"binary": str(binary), "dec_api": dec_api, "chn_api": chn_api, "K": a.K, "N": a.N,
-            "dec_ite": a.dec_ite, "pip_threads": a.pip_threads, "replicated_stages": a.replicated_stages,
+    return {"binary": str(binary), "api": a.api, "chn_api": a.chn_api, "rate": "1/2", "dec_ite": a.dec_ite,
+            "pip_threads": a.pip_threads, "replicated_stages": a.replicated_stages,
             "snr": [a.snr_min, a.snr_max, a.snr_step], "max_fe": a.max_fe, "max_fra": a.max_fra,
             "max_time": a.max_time, "task_stats": a.task_stats, "rt_stats": not a.no_rt_stats,
             "rt_skip": a.rt_skip, "extra": a.extra}
@@ -441,7 +495,7 @@ def run_one(a, cmd, env_delta, base_env, log_path, cwd):
 def probe(a, binary, dec_api, chn_api, base_env, log_path, cwd):
     """A short run with SPU_GPU_WAIT=spin: does the binary run with these APIs, and does its StreamPU have the
     'spin' wait mode? (The older ones read anything but 'poll' as 'block'.) Returns that, and the run's time."""
-    cmd = build_command(a, binary, dec_api, chn_api, a.frames_min, stage_threads(a, a.min_replicas),
+    cmd = build_command(a, binary, dec_api, chn_api, a.K_min, a.frames_min, stage_threads(a, a.min_replicas),
                         max_fra=PROBE_FRAMES)
     env_delta = feature_env({"fusion": "on", "dispatch": "n/a", "async": "off", "wait": "spin"})
     rc, stopped, wall, text = run_one(a, cmd, env_delta, base_env, log_path, cwd)
@@ -562,30 +616,36 @@ def summarize(csv_path):
 
     thr, p99 = defaultdict(list), defaultdict(list)
     for r in ok:
-        key = (int(r["n_frames"]), int(r["replicas"]), r["ebn0"], r["fusion"], r["dispatch"], r["async"],
-               r["wait"])
+        key = (int(r["K"]), int(r["n_frames"]), int(r["replicas"]), r["ebn0"]) + tuple(r[s] for s in SETTINGS)
         thr[key].append(float(r["sim_thr_mbps"]))
         if to_float(r["e2e_p99_us"]) is not None:
             p99[key].append(float(r["e2e_p99_us"]))
     thr = {k: statistics.median(v) for k, v in thr.items()}
     p99 = {k: statistics.median(v) for k, v in p99.items()}
+    npt = 4  # (K, frames, replicas, Eb/N0) come first in a key, then the SETTINGS
     defaults = dict(DEFAULTS)
-    if all(k[4] == "n/a" for k in thr):
+    if all(k[npt + SETTINGS.index("dispatch")] == "n/a" for k in thr):
         defaults["dispatch"] = "n/a"
-    if not any(k[6] == "spin" for k in thr):  # a StreamPU without 'spin' waits in 'block' by default
+    if not any(k[npt + SETTINGS.index("wait")] == "spin" for k in thr):  # no 'spin': 'block' is the default
         defaults["wait"] = "block"
-    default = tuple(defaults[name] for name in FEATURES)
-    npt = 3  # (frames, replicas, Eb/N0) come first in a key, then the switches
+    if not any(k[npt] == defaults["variant"] for k in thr):  # no nonbatched run: compare to the first chain
+        defaults["variant"] = sorted({k[npt] for k in thr}, key=VARIANTS.index)[0]
+    default = tuple(defaults[name] for name in SETTINGS)
+    w = 34  # width of a 'variant/fusion/dispatch/async/wait' column
 
     def point_order(pt):
-        return pt[0], pt[1], float(pt[2])
+        return pt[0], pt[1], pt[2], float(pt[3])
+
+    def point_str(pt):
+        return f"{pt[0]:>5} {pt[1]:>6} {pt[2]:>4} {pt[3]:>6}"
 
     out.append("")
     out.append("Throughput (SIM_THR, Mb/s, median over the repeats) and end-to-end P99 latency per point.")
-    out.append("Combinations read fusion/dispatch/async/wait; 'default' is StreamPU's: " + combo_str(default))
+    out.append("Combinations read chain/fusion/dispatch/async/wait. 'default' is the reference: the "
+               f"{defaults['variant']} chain with StreamPU's defaults, " + combo_str(default))
     out.append("")
-    head = (f"{'frames':>6} {'repl':>4} {'Eb/N0':>6} | {'best throughput':<26} {'Mb/s':>9} {'default':>9} "
-            f"{'gain':>6} | {'lowest E2E P99':<26} {'P99 (us)':>10} {'default':>10}")
+    head = (f"{'K':>5} {'frames':>6} {'repl':>4} {'Eb/N0':>6} | {'best throughput':<{w}} {'Mb/s':>9} {'default':>9} "
+            f"{'gain':>6} | {'lowest E2E P99':<{w}} {'P99 (us)':>10} {'default':>10}")
     out.append(head)
     out.append("-" * len(head))
     for point in sorted({k[:npt] for k in thr}, key=point_order):
@@ -596,20 +656,20 @@ def summarize(csv_path):
         lat = {k: v for k, v in p99.items() if k[:npt] == point}
         best_lat = min(lat, key=lat.get) if lat else None
         ref_lat = p99.get(point + default)
-        out.append(f"{point[0]:>6} {point[1]:>4} {point[2]:>6} | {combo_str(best[npt:]):<26} {cands[best]:>9.2f} "
+        out.append(f"{point_str(point)} | {combo_str(best[npt:]):<{w}} {cands[best]:>9.2f} "
                    f"{(f'{ref:.2f}' if ref else '-'):>9} {gain:>6} | "
-                   f"{(combo_str(best_lat[npt:]) if best_lat else '-'):<26} "
+                   f"{(combo_str(best_lat[npt:]) if best_lat else '-'):<{w}} "
                    f"{(f'{lat[best_lat]:.1f}' if best_lat else '-'):>10} "
                    f"{(f'{ref_lat:.1f}' if ref_lat else '-'):>10}")
 
     out.append("")
-    out.append("Effect of each switch: throughput ratio against its default value, all else equal")
-    out.append("(geometric mean, min and max over the matching pairs of points).")
+    out.append("Effect of the chain and of each switch: throughput ratio against the reference value, all else")
+    out.append("equal (geometric mean, min and max over the matching pairs of points).")
     out.append("")
-    head = f"{'switch':<9} {'value':<9} {'vs':<7} {'pairs':>5} {'geomean':>8} {'min':>7} {'max':>7}"
+    head = f"{'setting':<9} {'value':<10} {'vs':<10} {'pairs':>5} {'geomean':>8} {'min':>7} {'max':>7}"
     out.append(head)
     out.append("-" * len(head))
-    for i, name in enumerate(FEATURES):
+    for i, name in enumerate(SETTINGS):
         idx = npt + i
         values = sorted({k[idx] for k in thr})
         ref_v = defaults[name] if defaults[name] in values else values[0]
@@ -619,17 +679,18 @@ def summarize(csv_path):
             ratios = [t / thr[k[:idx] + (ref_v,) + k[idx + 1:]] for k, t in thr.items()
                       if k[idx] == v and k[:idx] + (ref_v,) + k[idx + 1:] in thr]
             if ratios:
-                out.append(f"{name:<9} {v:<9} {ref_v:<7} {len(ratios):>5} {statistics.geometric_mean(ratios):>8.3f} "
-                           f"{min(ratios):>7.3f} {max(ratios):>7.3f}")
+                out.append(f"{name:<9} {v:<10} {ref_v:<10} {len(ratios):>5} "
+                           f"{statistics.geometric_mean(ratios):>8.3f} {min(ratios):>7.3f} {max(ratios):>7.3f}")
 
     out.append("")
     out.append("Top 10 throughputs")
     out.append("")
-    head = f"{'frames':>6} {'repl':>4} {'Eb/N0':>6} {'fusion/dispatch/async/wait':<26} {'Mb/s':>9} {'P99 (us)':>10}"
+    head = (f"{'K':>5} {'frames':>6} {'repl':>4} {'Eb/N0':>6} {'chain/fusion/dispatch/async/wait':<{w}} {'Mb/s':>9} "
+            f"{'P99 (us)':>10}")
     out.append(head)
     out.append("-" * len(head))
     for k in sorted(thr, key=thr.get, reverse=True)[:10]:
-        out.append(f"{k[0]:>6} {k[1]:>4} {k[2]:>6} {combo_str(k[npt:]):<26} {thr[k]:>9.2f} "
+        out.append(f"{point_str(k[:npt])} {combo_str(k[npt:]):<{w}} {thr[k]:>9.2f} "
                    f"{(f'{p99[k]:.1f}' if k in p99 else '-'):>10}")
     return "\n".join(out)
 
@@ -645,9 +706,13 @@ def main():
         print(summarize(csv_path))
         return 0
 
-    dec_api, chn_api = API_PAIRS[a.api]
-    if a.chn_api:
-        chn_api = a.chn_api
+    available = CHAINS[a.api]
+    variants = a.variants or DEFAULT_VARIANTS
+    absent = [v for v in variants if v not in available]
+    if absent and a.variants:
+        sys.exit(f"(EE) --api {a.api} has no {', '.join(absent)} chain (it has: {', '.join(available)})")
+    variants = [v for v in variants if v in available]  # the default asks for batched: SYCL has none
+    chains = {v: (available[v][0], a.chn_api or available[v][1]) for v in variants}  # variant -> (dec, chn)
     binary = find_binary(a.bin)
     if not os.access(binary, os.X_OK):
         sys.exit(f"(EE) {binary} is not an executable")
@@ -661,11 +726,21 @@ def main():
               file=sys.stderr)
     base_env["AFF3CT_CLI_PATH"] = str(cli_path.resolve())
 
-    compiled = compiled_dec_apis(binary, base_env)
-    if compiled is not None and dec_api not in compiled:
-        sys.exit(f"(EE) {binary} was not built with --dec-api {dec_api} (compiled: {', '.join(compiled)})")
+    Ks = sweep_values(a.K_min, a.K_max, a.K_step if a.K_step is not None else 1)
+    g_dir = cli_path.resolve() / "conf" / "enc" / "LDPC" / "5G"
+    missing = [(K, g_matrix(K)) for K in Ks if not (g_dir / g_matrix(K)).is_file()]
+    if missing:
+        sys.exit(f"(EE) {g_dir} lacks the encoder matrix of some K (the binary would crash on them):\n"
+                 + "\n".join(f"       K = {K:<5} needs {name}" for K, name in missing)
+                 + "\n     Use --cli-path with an AFF3CT folder whose conf/ has them, or leave these K out.")
 
-    dispatch_applies = bool({backend(dec_api), backend(chn_api)} & DISPATCH_BACKENDS)
+    compiled = compiled_dec_apis(binary, base_env)
+    not_built = [dec for dec, _ in chains.values() if compiled is not None and dec not in compiled]
+    if not_built:
+        sys.exit(f"(EE) {binary} was not built with --dec-api {', '.join(not_built)} "
+                 f"(compiled: {', '.join(compiled)})")
+
+    dispatch_applies = any({backend(dec), backend(chn)} & DISPATCH_BACKENDS for dec, chn in chains.values())
     requested = {name: getattr(a, f"feat_{name}") for name in FEATURES}
     values = {name: requested[name] or list(CHOICES[name]) for name in FEATURES}
     if not dispatch_applies:
@@ -676,7 +751,7 @@ def main():
     csv_path = out_dir / "results.csv"
     logs_dir = out_dir / "logs"
     config_path = out_dir / "config.json"
-    fixed = fixed_settings(a, binary, dec_api, chn_api)
+    fixed = fixed_settings(a, binary)
     done = set()
     if csv_path.is_file() and not a.dry_run:
         if not a.resume:
@@ -695,37 +770,44 @@ def main():
     probe_note = "skipped (--dry-run)"
     if not a.dry_run:
         logs_dir.mkdir(parents=True, exist_ok=True)
-        print(f"# first short run ({PROBE_FRAMES} frames per SNR point)...", flush=True)
-        has_spin, probe_wall = probe(a, binary, dec_api, chn_api, base_env, logs_dir / "probe.log", out_dir)
-        probe_note = f"ok in {probe_wall:.1f} s, StreamPU waits: " + ("spin, block, poll" if has_spin else
-                                                                     "block, poll (no spin)")
+        print(f"# first short run per chain ({PROBE_FRAMES} frames per SNR point)...", flush=True)
+        walls = []
+        for v, (dec, chn) in chains.items():
+            has_spin, wall = probe(a, binary, dec, chn, base_env, logs_dir / f"probe_{v}.log", out_dir)
+            walls.append(f"{v} {wall:.1f} s")
+        probe_note = f"ok ({', '.join(walls)}), StreamPU waits: " + ("spin, block, poll" if has_spin else
+                                                                    "block, poll (no spin)")
         if not has_spin and "spin" in values["wait"]:
             if requested["wait"]:
                 sys.exit("(EE) --wait spin: the StreamPU of this binary has no 'spin' wait mode (block, poll)")
             values["wait"].remove("spin")
 
-    frames = frame_counts(a.frames_min, a.frames_max, a.frames_step)
-    replicas = list(range(a.min_replicas, a.max_replicas + 1))
+    frames = sweep_values(a.frames_min, a.frames_max, a.frames_step)
+    replicas = sweep_values(a.min_replicas, a.max_replicas, a.replicas_step)
     combos = [dict(zip(FEATURES, c)) for c in itertools.product(*(values[n] for n in FEATURES))]
     # Repeats outermost, so that the runs of one combination are spread over the whole sweep.
     plan = []
     shuffler = random.Random(a.seed)
     for r in range(1, a.repeat + 1):
-        runs = [(r, nf, rep, c) for nf in frames for rep in replicas for c in combos]
+        runs = [(r, v, K, nf, rep, c) for v in variants for K in Ks for nf in frames for rep in replicas
+                for c in combos]
         if a.shuffle:
             shuffler.shuffle(runs)
         plan += runs
-    todo = [run for run in plan if run_id(run[0], run[1], run[2], run[3]) not in done]
+    todo = [run for run in plan if run_id(*run) not in done]
 
     criteria = " or ".join(s for s in (f"{a.max_fe} frame errors" if a.max_fe else "",
                                        f"{a.max_fra} frames" if a.max_fra else "") if s)
     print(f"# binary      : {binary}")
-    print(f"# APIs        : decoder {dec_api}, channel {chn_api}")
-    print(f"# code        : K={a.K} N={a.N}, {a.dec_ite} iterations")
+    print(f"# chains      : " + ", ".join(f"{v} (decoder {dec}, channel {chn})" for v, (dec, chn) in chains.items())
+          + (f"  [{a.api} has no {', '.join(absent)}]" if absent else ""))
+    print(f"# code        : 5G LDPC, rate 1/2 (N = 2K), BP flooding OMS, {a.dec_ite} iterations")
+    print(f"# K           : {', '.join(map(str, Ks))}")
     print(f"# Eb/N0 (dB)  : {', '.join(a.snr_points)}")
     print(f"# frames      : {', '.join(map(str, frames))}")
-    print(f"# threads     : {threads_label(a, replicas)}  (replicas on stage(s) "
+    print(f"# replicas R  : {', '.join(map(str, replicas))}  (stage(s) "
           f"{', '.join(f'{s} {STAGE_NAMES[s]}' for s in a.replicated_stages)})")
+    print(f"# threads     : {threads_label(a)}")
     for name in FEATURES:
         print(f"# {name:<11} : {', '.join(values[name])}"
               + ("  (no CUDA, HIP or Vulkan task)" if name == "dispatch" and not dispatch_applies else ""))
@@ -738,8 +820,8 @@ def main():
         print(f"# cleared env : {', '.join(dropped)}")
     if a.extra:
         print(f"# extra args  : {shlex.join(a.extra)}")
-    print(f"# runs        : {len(plan)} ({len(combos)} combinations x {len(frames)} frame counts x "
-          f"{len(replicas)} replica counts x {a.repeat} repeat(s))" +
+    print(f"# runs        : {len(plan)} ({len(chains)} chain(s) x {len(combos)} combinations x {len(Ks)} K x "
+          f"{len(frames)} frame counts x {len(replicas)} replica counts x {a.repeat} repeat(s))" +
           (f", shuffled (seed {a.seed})" if a.shuffle else "") +
           (f", {len(plan) - len(todo)} already done" if done else ""))
     if not a.dry_run:
@@ -749,14 +831,15 @@ def main():
     print("#", flush=True)
 
     if a.dry_run:
-        for repeat, nf, rep, combo in todo:
-            cmd = build_command(a, binary, dec_api, chn_api, nf, stage_threads(a, rep))
+        for repeat, variant, K, nf, rep, combo in todo:
+            dec, chn = chains[variant]
+            cmd = build_command(a, binary, dec, chn, K, nf, stage_threads(a, rep))
             print(shell_line(cmd, feature_env(combo)))
         return 0
 
     if not (a.resume and config_path.is_file()):
         config_path.write_text(json.dumps(
-            {"argv": sys.argv, "fixed": fixed, "frames": frames, "replicas": replicas, "values": values,
+            {"argv": sys.argv, "fixed": fixed, "chains": chains, "K": Ks, "frames": frames, "replicas": replicas, "values": values,
              "snr_points": a.snr_points, "started": datetime.datetime.now().isoformat(timespec="seconds")},
             indent=2) + "\n")
 
@@ -767,14 +850,15 @@ def main():
         writer = csv.DictWriter(f, fieldnames=FIELDS)
         if new_file:
             writer.writeheader()
-        for i, (repeat, nf, rep, combo) in enumerate(todo, 1):
+        for i, (repeat, variant, K, nf, rep, combo) in enumerate(todo, 1):
+            dec_api, chn_api = chains[variant]
             threads = stage_threads(a, rep)
-            rid = run_id(repeat, nf, rep, combo)
+            rid = run_id(repeat, variant, K, nf, rep, combo)
             log_path = logs_dir / f"{rid}.log"
-            cmd = build_command(a, binary, dec_api, chn_api, nf, threads)
+            cmd = build_command(a, binary, dec_api, chn_api, K, nf, threads)
             env_delta = feature_env(combo)
 
-            label = (f"[{i}/{len(todo)}] nf={nf:<4} rep={rep:<2} fusion={combo['fusion']:<3} "
+            label = (f"[{i}/{len(todo)}] {dec_api:<14} K={K:<4} nf={nf:<4} rep={rep:<2} fusion={combo['fusion']:<3} "
                      f"dispatch={combo['dispatch']:<8} async={combo['async']:<3} wait={combo['wait']:<5}")
             print(label, end=" ", flush=True)
             try:
@@ -795,8 +879,9 @@ def main():
                 statuses.append(status)
                 final, e2e, chn, dec = pt.get("final", {}), pt.get("e2e", {}), pt.get("chn", {}), pt.get("dec", {})
                 writer.writerow({
-                    "run_id": rid, "repeat": repeat, "api": a.api, "dec_api": dec_api, "chn_api": chn_api,
-                    "n_frames": nf, "replicas": rep, "pip_threads": ",".join(map(str, threads)), **combo,
+                    "run_id": rid, "repeat": repeat, "api": a.api, "variant": variant, "dec_api": dec_api,
+                    "chn_api": chn_api,
+                    "K": K, "N": 2 * K, "n_frames": nf, "replicas": rep, "pip_threads": ",".join(map(str, threads)), **combo,
                     "ebn0": ebn0, "status": status, "exit_code": rc, "wall_s": f"{wall:.1f}", **final,
                     "e2e_avg_us": e2e.get("avg"), "e2e_p50_us": e2e.get("p50"), "e2e_p99_us": e2e.get("p99"),
                     "e2e_p999_us": e2e.get("p999"), "e2e_max_us": e2e.get("max"), "e2e_thr_fps": e2e.get("thr"),
