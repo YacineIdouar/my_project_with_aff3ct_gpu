@@ -12,10 +12,15 @@
 //   noise statistics, at 1 and 4 frames per firing;
 //   aff3ct::module::Decoder_LDPC_BP_flooding_hip_batched (n_f frames per chain) vs Decoder_LDPC_BP_flooding_gpu (one
 //   frame per chain, HIP): same decoded bits for every frame.
+// - SYCL: aff3ct::module::Channel_AWGN_LLR_prng_sycl_batched vs Channel_AWGN_LLR_prng_gpu (Philox, SYCL codelet): same
+//   seed, same counter sequence, same launch, so the same noisy frames, at 1 and 4 frames per firing;
+//   aff3ct::module::Decoder_LDPC_BP_flooding_sycl_batched (n_f frames per chain) vs Decoder_LDPC_BP_flooding_gpu (one
+//   frame per chain, SYCL): same decoded bits for every frame. On the SYCL platform given as 4th argument (StreamPU's
+//   numbering: the platforms that have a GPU), device 0.
 // - Every backend: the frame-loop variant of the batched decoder (the threads of one frame, each looping over the n_f
 //   frames) vs the same original decoder: same decoded bits for every frame.
 //
-// Usage: pipeline_tidepu_check [K] [N] [n_ite]   (5G LDPC, default K=1000 N=2000 n_ite=10)
+// Usage: pipeline_tidepu_check [K] [N] [n_ite] [sycl_platform]   (5G LDPC, default K=1000 N=2000 n_ite=10, platform 0)
 
 #include <cmath>
 #include <cstdint>
@@ -39,6 +44,10 @@
 #ifdef DECODER_HIP
 #include "Module/Channel/Channel_AWGN_LLR_hiprand_batched.hpp"
 #include "Module/Decoder_gpu/Decoder_LDPC_BP_flooding_hip_batched.hpp"
+#endif
+#ifdef DECODER_SYCL
+#include "Module/Channel/Channel_AWGN_LLR_prng_sycl_batched.hpp"
+#include "Module/Decoder_gpu/Decoder_LDPC_BP_flooding_sycl_batched.hpp"
 #endif
 #ifdef DECODER_VULKAN
 #include "Module/Channel/Channel_AWGN_LLR_prng_vulkan_batched.hpp"
@@ -134,21 +143,22 @@ run(spu::module::Module& module,
 using make_channel = std::function<std::unique_ptr<spu::module::Module>(int N, int seed)>;
 using make_decoder = std::function<std::unique_ptr<spu::module::Module>()>;
 
-// Selects the (per-frame) codelet of 'api' on the single task of an original module.
+// Selects the (per-frame) codelet of 'api' on the single task of an original module, on device 0 of 'platform' (SYCL
+// only; the module's handlers must have been built for that platform too).
 template<class M>
 std::unique_ptr<spu::module::Module>
-on_api(std::unique_ptr<M> module, const std::string& task_name, const api exec_api)
+on_api(std::unique_ptr<M> module, const std::string& task_name, const api exec_api, const int platform = 0)
 {
-    (*module)(task_name).set_execution_device_info({ exec_api, 0, 0 }, true);
+    (*module)(task_name).set_execution_device_info({ exec_api, 0, platform }, true);
     return module;
 }
 
-// Switches a Generic module to 'api'.
+// Switches a Generic module to 'api', on device 0 of 'platform' (SYCL only).
 template<class M>
 std::unique_ptr<spu::module::Module>
-use_api(std::unique_ptr<M> module, const api exec_api)
+use_api(std::unique_ptr<M> module, const api exec_api, const int platform = 0)
 {
-    module->use(exec_api, 0);
+    module->use(exec_api, 0, platform);
     return module;
 }
 
@@ -271,6 +281,8 @@ main(int argc, char** argv)
     const int K = argc > 1 ? std::atoi(argv[1]) : 1000;
     const int N = argc > 2 ? std::atoi(argv[2]) : 2 * K;
     const int n_ite = argc > 3 ? std::atoi(argv[3]) : 10;
+    const int sycl_plt = argc > 4 ? std::atoi(argv[4]) : 0;
+    (void)sycl_plt; // only read with DECODER_SYCL
     const auto bg = aff3ct::tools::build_5G_base_graph(K, N);
     const int N_LDPC = (int)(bg.num_cols * bg.Zc);
 
@@ -329,6 +341,49 @@ main(int argc, char** argv)
           return use_api(
             std::make_unique<aff3ct::module::Decoder_LDPC_BP_flooding_hip_batched>(K, N_LDPC, N, n_ite, true),
             api::HIP);
+      });
+#endif
+#ifdef DECODER_SYCL
+    // The original modules build their SYCL handlers in their constructor, for the platform given there: the same as
+    // the one their task runs on.
+    test_backend(
+      "SYCL (platform " + std::to_string(sycl_plt) +
+        "), Philox port vs Channel_AWGN_LLR_prng_gpu / batched decoder vs Decoder_LDPC_BP_flooding_gpu",
+      K,
+      N,
+      n_ite,
+      [sycl_plt](int n, int seed)
+      {
+          return on_api(std::make_unique<aff3ct::module::Channel_AWGN_LLR_prng_gpu<float>>(n, seed, 0, sycl_plt),
+                        "add_noise_gpu",
+                        api::SYCL,
+                        sycl_plt);
+      },
+      [sycl_plt](int n, int seed)
+      {
+          return use_api(
+            std::make_unique<aff3ct::module::Channel_AWGN_LLR_prng_sycl_batched>(n, seed), api::SYCL, sycl_plt);
+      },
+      [&]()
+      {
+          return on_api(
+            std::make_unique<aff3ct::module::Decoder_LDPC_BP_flooding_gpu<float, int>>(K, N_LDPC, N, n_ite, 0, sycl_plt),
+            "decode_siho_gpu",
+            api::SYCL,
+            sycl_plt);
+      },
+      [&]()
+      {
+          return use_api(std::make_unique<aff3ct::module::Decoder_LDPC_BP_flooding_sycl_batched>(K, N_LDPC, N, n_ite),
+                         api::SYCL,
+                         sycl_plt);
+      },
+      [&]()
+      {
+          return use_api(
+            std::make_unique<aff3ct::module::Decoder_LDPC_BP_flooding_sycl_batched>(K, N_LDPC, N, n_ite, true),
+            api::SYCL,
+            sycl_plt);
       });
 #endif
 #ifdef DECODER_VULKAN

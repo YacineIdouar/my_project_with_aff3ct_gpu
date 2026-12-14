@@ -378,9 +378,9 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Check of the batched channels and LDPC decoders against the original modules, for each backend that has them
-# (CUDA, HIP, Vulkan)
+# (CUDA, HIP, SYCL, Vulkan)
 # ---------------------------------------------------------------------------
-if(DECODER_CUDA OR DECODER_HIP OR DECODER_VULKAN)
+if(DECODER_CUDA OR DECODER_HIP OR DECODER_SYCL OR DECODER_VULKAN)
     add_executable(pipeline_tidepu_check
         ${link-objects}
         ${CMAKE_CURRENT_SOURCE_DIR}/src/main_tidepu_check.cpp
