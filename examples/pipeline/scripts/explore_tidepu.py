@@ -4,7 +4,7 @@
 For one API (CUDA, HIP, SYCL or VULKAN), runs pipeline_6st on every combination of:
   - chain                  the channel and decoder modules of the API, per --variants: nonbatched (CUDA:
                            --chn-api CUDA --dec-api CUDA), batched (CUDA_BATCHED for both) and, on request,
-                           loop (--dec-api CUDA_LOOP with the batched channel). SYCL has nonbatched only
+                           loop (--dec-api CUDA_LOOP with the batched channel)
   - information bits      K, from --K-min to --K-max by --K-step (or doubling); the code is the 5G LDPC at rate 1/2
                            (N = 2K), decoded with BP flooding (OMS)
   - frames per firing      --n-frames, from --frames-min to --frames-max (doubling, or --frames-step)
@@ -15,8 +15,7 @@ For one API (CUDA, HIP, SYCL or VULKAN), runs pipeline_6st on every combination 
   - dispatch mode          SPU_GPU_DISPATCH_MODE     cached | one_shot  (n/a when no task runs on CUDA,
                                                      HIP or Vulkan: SYCL has no cached path)
   - asynchronous stages    SPU_GPU_ASYNC             off | on
-  - wait mode              SPU_GPU_WAIT              spin | block | poll  (spin only if the StreamPU the
-                                                     binary links has it: older ones know block and poll)
+The wait mode is not swept: every run waits for the GPU in poll mode (SPU_GPU_WAIT=poll).
 
 Every run simulates the Eb/N0 points from --snr-min to --snr-max, --snr-step apart. Each point ends after
 --max-fe frame errors or --max-fra frames (AFF3CT's -e and -n). A run never lasts more than --max-time
@@ -47,7 +46,7 @@ Examples:
       --frames-min 8 --frames-max 32 --max-replicas 3 --pip-threads 1,6,1,2,x,1 \\
       --snr-min 1 --snr-max 3.01 --snr-step 0.5 --max-fe 500 --max-fra 100000
   scripts/explore_tidepu.py --api VULKAN --frames-min 4 --frames-max 32 --max-replicas 2 \\
-      --wait block,poll -- --dev-id 1
+      --async on -- --dev-id 1
   scripts/explore_tidepu.py --summary-only --out tidepu_explore/CUDA_20261214-101500
 
 Arguments after '--' go to pipeline_6st as they are (e.g. --dev-id, --plt-id, --gpu-transfer copy).
@@ -80,20 +79,21 @@ STAGE_NAMES = ("generate", "encode -> modulate", "add_noise", "demodulate -> dep
 CHN_STAGE, DEC_STAGE = 2, 4
 
 # --api -> its chains, per variant: (--dec-api, --chn-api). A chain keeps the channel and the decoder on the same
-# kind of module; the *_LOOP decoders (the batched module with frame-loop kernels) take the batched channel. SYCL
-# has no batched modules.
+# kind of module; the *_LOOP decoders (the batched module with frame-loop kernels) take the batched channel.
 CHAINS = {
     "CUDA": {"nonbatched": ("CUDA", "CUDA"), "batched": ("CUDA_BATCHED", "CUDA_BATCHED"),
              "loop": ("CUDA_LOOP", "CUDA_BATCHED")},
     "HIP": {"nonbatched": ("HIP", "HIP_PRNG"), "batched": ("HIP_BATCHED", "HIP_BATCHED"),
             "loop": ("HIP_LOOP", "HIP_BATCHED")},
-    "SYCL": {"nonbatched": ("SYCL", "SYCL_PRNG")},
+    "SYCL": {"nonbatched": ("SYCL", "SYCL_PRNG"), "batched": ("SYCL_BATCHED", "SYCL_BATCHED"),
+             "loop": ("SYCL_LOOP", "SYCL_BATCHED")},
     "VULKAN": {"nonbatched": ("VULKAN", "VULKAN_PRNG"), "batched": ("VULKAN_BATCHED", "VULKAN_BATCHED"),
                "loop": ("VULKAN_LOOP", "VULKAN_BATCHED")},
 }
 VARIANTS = ("nonbatched", "batched", "loop")
 DEFAULT_VARIANTS = ["nonbatched", "batched"]
-CHN_APIS = ("CPU", "CUDA", "CUDA_BATCHED", "HIP_PRNG", "HIP_BATCHED", "SYCL_PRNG", "VULKAN_PRNG", "VULKAN_BATCHED")
+CHN_APIS = ("CPU", "CUDA", "CUDA_BATCHED", "HIP_PRNG", "HIP_BATCHED", "SYCL_PRNG", "SYCL_BATCHED", "VULKAN_PRNG",
+            "VULKAN_BATCHED")
 DISPATCH_BACKENDS = {"CUDA", "HIP", "VULKAN"}  # the backends with a cached path (Device_interface.hpp)
 
 FEATURES = ("fusion", "dispatch", "async", "wait")
@@ -103,11 +103,10 @@ CHOICES = {
     "fusion": ("on", "off"),
     "dispatch": ("cached", "one_shot"),
     "async": ("off", "on"),
-    "wait": ("spin", "block", "poll"),
+    "wait": ("poll",),  # one value: not swept, no option
 }
-# The reference of the summary: the per-frame modules with StreamPU's own defaults. The wait mode is 'block' in the
-# StreamPU versions that have no 'spin'.
-DEFAULTS = {"variant": "nonbatched", "fusion": "on", "dispatch": "cached", "async": "off", "wait": "spin"}
+# The reference of the summary: the per-frame modules with StreamPU's own defaults (and the poll wait).
+DEFAULTS = {"variant": "nonbatched", "fusion": "on", "dispatch": "cached", "async": "off", "wait": "poll"}
 PROBE_FRAMES = 64  # frames per SNR point of the first short run (-n)
 
 CLEARED_ENV = ("SPU_GPU_FUSION", "SPU_GPU_ASYNC", "SPU_GPU_WAIT", "SPU_GPU_DISPATCH_MODE",
@@ -228,10 +227,12 @@ def parse_args(argv):
                    "replicated stage(s) is replaced by the swept replica count. Stages: "
                    + ", ".join(f"{i} {n}" for i, n in enumerate(STAGE_NAMES)) + " [1,4,1,1,x,1]")
 
-    g = p.add_argument_group("TidePU switches (comma-separated subsets; all values by default)")
+    g = p.add_argument_group("TidePU switches (comma-separated subsets; all values by default; the wait mode is "
+                             "always poll)")
     for name in FEATURES:
-        g.add_argument(f"--{name}", dest=f"feat_{name}", type=comma_choices(name), default=None,
-                       metavar=",".join(CHOICES[name]))
+        if len(CHOICES[name]) > 1:
+            g.add_argument(f"--{name}", dest=f"feat_{name}", type=comma_choices(name), default=None,
+                           metavar=",".join(CHOICES[name]))
 
     g = p.add_argument_group("SNR points and end of a run")
     g.add_argument("--snr-min", type=float, default=2.5, help="first Eb/N0 (dB) [%(default)s]")
@@ -493,11 +494,10 @@ def run_one(a, cmd, env_delta, base_env, log_path, cwd):
 
 
 def probe(a, binary, dec_api, chn_api, base_env, log_path, cwd):
-    """A short run with SPU_GPU_WAIT=spin: does the binary run with these APIs, and does its StreamPU have the
-    'spin' wait mode? (The older ones read anything but 'poll' as 'block'.) Returns that, and the run's time."""
+    """A short run: does the binary run with these APIs, and apply the wait mode? Returns the run's time."""
     cmd = build_command(a, binary, dec_api, chn_api, a.K_min, a.frames_min, stage_threads(a, a.min_replicas),
                         max_fra=PROBE_FRAMES)
-    env_delta = feature_env({"fusion": "on", "dispatch": "n/a", "async": "off", "wait": "spin"})
+    env_delta = feature_env({"fusion": "on", "dispatch": "n/a", "async": "off", "wait": "poll"})
     rc, stopped, wall, text = run_one(a, cmd, env_delta, base_env, log_path, cwd)
     m = RUNTIME_RE.search(text)
     if rc != 0 or stopped is not None or m is None:
@@ -505,7 +505,10 @@ def probe(a, binary, dec_api, chn_api, base_env, log_path, cwd):
                else "no '# GPU runtime:' line")
         tail = "\n".join(text.splitlines()[-15:])
         sys.exit(f"(EE) the first short run failed ({why}), see {log_path}:\n{tail}")
-    return m.group(3) == "spin", wall
+    if m.group(3) != "poll":
+        sys.exit(f"(EE) the first short run waited in '{m.group(3)}' mode, not 'poll': the StreamPU of this binary "
+                 f"does not read SPU_GPU_WAIT=poll, see {log_path}")
+    return wall
 
 
 def to_float(raw):
@@ -626,10 +629,10 @@ def summarize(csv_path):
     defaults = dict(DEFAULTS)
     if all(k[npt + SETTINGS.index("dispatch")] == "n/a" for k in thr):
         defaults["dispatch"] = "n/a"
-    if not any(k[npt + SETTINGS.index("wait")] == "spin" for k in thr):  # no 'spin': 'block' is the default
-        defaults["wait"] = "block"
-    if not any(k[npt] == defaults["variant"] for k in thr):  # no nonbatched run: compare to the first chain
-        defaults["variant"] = sorted({k[npt] for k in thr}, key=VARIANTS.index)[0]
+    for i, name in enumerate(SETTINGS):  # a reference value not swept (e.g. --fusion off): the first one swept
+        present = {k[npt + i] for k in thr}
+        if defaults[name] not in present:
+            defaults[name] = min(present, key=lambda v: CHOICES[name].index(v) if v in CHOICES[name] else -1)
     default = tuple(defaults[name] for name in SETTINGS)
     w = 34  # width of a 'variant/fusion/dispatch/async/wait' column
 
@@ -711,7 +714,7 @@ def main():
     absent = [v for v in variants if v not in available]
     if absent and a.variants:
         sys.exit(f"(EE) --api {a.api} has no {', '.join(absent)} chain (it has: {', '.join(available)})")
-    variants = [v for v in variants if v in available]  # the default asks for batched: SYCL has none
+    variants = [v for v in variants if v in available]
     chains = {v: (available[v][0], a.chn_api or available[v][1]) for v in variants}  # variant -> (dec, chn)
     binary = find_binary(a.bin)
     if not os.access(binary, os.X_OK):
@@ -741,8 +744,8 @@ def main():
                  f"(compiled: {', '.join(compiled)})")
 
     dispatch_applies = any({backend(dec), backend(chn)} & DISPATCH_BACKENDS for dec, chn in chains.values())
-    requested = {name: getattr(a, f"feat_{name}") for name in FEATURES}
-    values = {name: requested[name] or list(CHOICES[name]) for name in FEATURES}
+    requested = {name: getattr(a, f"feat_{name}", None) for name in FEATURES}  # wait has no option
+    values = {name: list(requested.get(name) or CHOICES[name]) for name in FEATURES}
     if not dispatch_applies:
         values["dispatch"] = ["n/a"]
 
@@ -771,16 +774,9 @@ def main():
     if not a.dry_run:
         logs_dir.mkdir(parents=True, exist_ok=True)
         print(f"# first short run per chain ({PROBE_FRAMES} frames per SNR point)...", flush=True)
-        walls = []
-        for v, (dec, chn) in chains.items():
-            has_spin, wall = probe(a, binary, dec, chn, base_env, logs_dir / f"probe_{v}.log", out_dir)
-            walls.append(f"{v} {wall:.1f} s")
-        probe_note = f"ok ({', '.join(walls)}), StreamPU waits: " + ("spin, block, poll" if has_spin else
-                                                                    "block, poll (no spin)")
-        if not has_spin and "spin" in values["wait"]:
-            if requested["wait"]:
-                sys.exit("(EE) --wait spin: the StreamPU of this binary has no 'spin' wait mode (block, poll)")
-            values["wait"].remove("spin")
+        walls = [f"{v} {probe(a, binary, dec, chn, base_env, logs_dir / f'probe_{v}.log', out_dir):.1f} s"
+                 for v, (dec, chn) in chains.items()]
+        probe_note = f"ok ({', '.join(walls)})"
 
     frames = sweep_values(a.frames_min, a.frames_max, a.frames_step)
     replicas = sweep_values(a.min_replicas, a.max_replicas, a.replicas_step)
