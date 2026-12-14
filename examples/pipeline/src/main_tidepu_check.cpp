@@ -7,9 +7,8 @@
 //   same seed, same counter sequence, same dispatch, so the same noisy frames, at 1 and 4 frames per firing;
 //   aff3ct::module::Decoder_LDPC_BP_flooding_vulkan_batched (n_f frames per chain) vs Decoder_LDPC_BP_flooding_gpu
 //   (one frame per chain, VULKAN): same decoded bits for every frame.
-// - HIP: aff3ct::module::Channel_AWGN_LLR_hiprand_batched has no original to match (the original HIP channel runs
-//   Philox, not hipRAND): checked against a second instance of itself (same seed, so the same noisy frames) and on the
-//   noise statistics, at 1 and 4 frames per firing;
+// - HIP: aff3ct::module::Channel_AWGN_LLR_hiprand_batched vs Channel_AWGN_LLR_gpu (hipRAND, HIP codelet): same seed,
+//   same states, same kernel, so the same noisy frames, at 1 and 4 frames per firing;
 //   aff3ct::module::Decoder_LDPC_BP_flooding_hip_batched (n_f frames per chain) vs Decoder_LDPC_BP_flooding_gpu (one
 //   frame per chain, HIP): same decoded bits for every frame.
 // - SYCL: aff3ct::module::Channel_AWGN_LLR_prng_sycl_batched vs Channel_AWGN_LLR_prng_gpu (Philox, SYCL codelet): same
@@ -162,8 +161,8 @@ use_api(std::unique_ptr<M> module, const api exec_api, const int platform = 0)
     return module;
 }
 
-// 'make_ref' may be empty, when no original module draws the same noise as the port (HIP: the original HIP channel
-// runs Philox, not hipRAND): the port is then compared with a second instance of itself, built with the same seed.
+// 'make_ref' may be empty, when no original module draws the same noise as the port: the port is then compared with a
+// second instance of itself, built with the same seed.
 void
 test_channel(const std::string& what, const int N, const make_channel& make_ref, const make_channel& make_new)
 {
@@ -318,11 +317,12 @@ main(int argc, char** argv)
 #endif
 #ifdef DECODER_HIP
     test_backend(
-      "HIP, hipRAND channel (vs itself) / batched decoder vs Decoder_LDPC_BP_flooding_gpu",
+      "HIP, hipRAND port vs Channel_AWGN_LLR_gpu / batched decoder vs Decoder_LDPC_BP_flooding_gpu",
       K,
       N,
       n_ite,
-      nullptr, // no original channel draws hipRAND noise
+      [](int n, int seed)
+      { return on_api(std::make_unique<aff3ct::module::Channel_AWGN_LLR_gpu<float>>(n, seed), "add_noise_gpu", api::HIP); },
       [](int n, int seed)
       { return use_api(std::make_unique<aff3ct::module::Channel_AWGN_LLR_hiprand_batched>(n, seed), api::HIP); },
       [&]()

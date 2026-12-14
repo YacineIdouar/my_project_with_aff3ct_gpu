@@ -111,14 +111,15 @@ static spu::device_interface::compute_api str_to_compute_api(const std::string& 
     std::exit(1);
 }
 
-// The channel module exists in three unrelated flavours: the AFF3CT factory one (CPU), the cuRAND
-// one declared in this example (CUDA), and Channel_AWGN_LLR_prng_gpu, whose hand-written
-// Philox4x32-10 generator is dispatched through HIP (HIP_PRNG), SYCL (SYCL_PRNG) or Vulkan
-// (VULKAN_PRNG) -- one codelet per backend on a single task, exactly like the decoder, so those
-// differ only by the compute_api set on the task. All flavours share their socket names, and all
+// The channel module exists in three unrelated flavours: the AFF3CT factory one (CPU),
+// Channel_AWGN_LLR_gpu, whose vendor generator is dispatched through CUDA (CUDA, cuRAND) or HIP
+// (HIP, hipRAND), and Channel_AWGN_LLR_prng_gpu, whose hand-written Philox4x32-10 generator is
+// dispatched through HIP (HIP_PRNG), SYCL (SYCL_PRNG) or Vulkan (VULKAN_PRNG) -- one codelet per
+// backend on a single task, exactly like the decoder, so the values of one module differ only by
+// the compute_api set on the task. All flavours share their socket names, and all
 // the GPU ones share their task name, but the CPU one does not, so the choice has to be carried
 // around at bind time.
-enum class channel_impl { CPU, CUDA, CUDA_BATCHED, HIP_PRNG, HIP_BATCHED, SYCL_PRNG, SYCL_BATCHED, VULKAN_PRNG,
+enum class channel_impl { CPU, CUDA, CUDA_BATCHED, HIP, HIP_PRNG, HIP_BATCHED, SYCL_PRNG, SYCL_BATCHED, VULKAN_PRNG,
                           VULKAN_BATCHED };
 
 static const char* channel_task_name(const channel_impl impl)
@@ -126,12 +127,13 @@ static const char* channel_task_name(const channel_impl impl)
     return impl == channel_impl::CPU ? "add_noise" : "add_noise_gpu";
 }
 
-// Which of Channel_AWGN_LLR_prng_gpu's codelets to run. Only meaningful for the *_PRNG values;
-// the cuRAND modules register a CUDA codelet and nothing else.
+// Which codelet of the chosen module to run. Channel_AWGN_LLR_gpu has one for CUDA and one for HIP,
+// Channel_AWGN_LLR_prng_gpu one per *_PRNG backend; the batched modules run on the one API they have.
 static spu::device_interface::compute_api channel_compute_api(const channel_impl impl)
 {
     switch (impl)
     {
+        case channel_impl::HIP:         return spu::device_interface::compute_api::HIP;
         case channel_impl::HIP_PRNG:    return spu::device_interface::compute_api::HIP;
         case channel_impl::HIP_BATCHED: return spu::device_interface::compute_api::HIP;
         case channel_impl::SYCL_PRNG:   return spu::device_interface::compute_api::SYCL;
@@ -152,6 +154,7 @@ static channel_impl str_to_channel_impl(const std::string& s, const char* opt)
     if (s == "CUDA_BATCHED")   return channel_impl::CUDA_BATCHED;
 #endif
 #ifdef DECODER_HIP
+    if (s == "HIP")            return channel_impl::HIP;
     if (s == "HIP_PRNG")       return channel_impl::HIP_PRNG;
     if (s == "HIP_BATCHED")    return channel_impl::HIP_BATCHED;
 #endif
@@ -165,7 +168,7 @@ static channel_impl str_to_channel_impl(const std::string& s, const char* opt)
 #endif
 
     std::cerr << "(EE) unsupported '" << opt << "' value '" << s
-              << "' (expected CPU, CUDA, <API>_PRNG or <API>_BATCHED among the compiled backends: "
+              << "' (expected CPU, CUDA, HIP, <API>_PRNG or <API>_BATCHED among the compiled backends: "
               << compiled_decoder_apis() << ")" << std::endl;
     std::exit(1);
 }
@@ -228,13 +231,14 @@ static void print_gpu_options_help()
               << compiled_decoder_apis() << "}  [" << default_decoder_api() << "]" << std::endl;
     std::cout << "  --chn-api <api>   Channel implementation, one of                          [CUDA]"
               << std::endl;
-    std::cout << "                    {CPU, CUDA, CUDA_BATCHED, HIP_PRNG, HIP_BATCHED," << std::endl;
+    std::cout << "                    {CPU, CUDA, CUDA_BATCHED, HIP, HIP_PRNG, HIP_BATCHED," << std::endl;
     std::cout << "                     SYCL_PRNG, SYCL_BATCHED, VULKAN_PRNG, VULKAN_BATCHED};"     << std::endl;
     std::cout << "                    CUDA_BATCHED runs cuRAND, HIP_BATCHED hipRAND,"              << std::endl;
     std::cout << "                    SYCL_BATCHED and VULKAN_BATCHED the Philox generator,"       << std::endl;
     std::cout << "                    on all the frames of a firing in one launch"                 << std::endl;
-    std::cout << "                    CUDA runs cuRAND; HIP_PRNG, SYCL_PRNG and VULKAN_PRNG"  << std::endl;
-    std::cout << "                    run the hand-written Philox4x32-10 generator"              << std::endl;
+    std::cout << "                    CUDA runs cuRAND and HIP hipRAND; HIP_PRNG, SYCL_PRNG"   << std::endl;
+    std::cout << "                    and VULKAN_PRNG run the hand-written Philox4x32-10"      << std::endl;
+    std::cout << "                    generator"                                                << std::endl;
     std::cout << "  --pip-threads <list>  Threads per pipeline stage             [1,4,1,1,1]"
               << std::endl;
     std::cout << "                    One comma-separated count per stage, in order:"                << std::endl;
@@ -441,10 +445,10 @@ struct modules
     std::unique_ptr<     module::Modem<>>        modem;
     // Exactly one of the three channels below is built (see --chn-api); 'channel' aliases it and
     // 'channel_task' names its single task, all flavours exposing the same CP/X_N/Y_N sockets.
-    // channel_gpu_prng serves HIP_PRNG, SYCL_PRNG and VULKAN_PRNG -- they differ only by the codelet
-    // the task is told to execute.
+    // channel_gpu serves CUDA and HIP, channel_gpu_prng HIP_PRNG, SYCL_PRNG and VULKAN_PRNG -- the
+    // values of one module differ only by the codelet the task is told to execute.
     std::unique_ptr<     module::Channel<>>                     channel_cpu;
-#ifdef DECODER_CUDA // cuRAND module, only built with CUDA (see Channel_AWGN_LLR_gpu.cpp)
+#if defined(DECODER_CUDA) || defined(DECODER_HIP) // cuRAND / hipRAND module (see Channel_AWGN_LLR_gpu.cpp)
 	std::unique_ptr<     module::Channel_AWGN_LLR_gpu<float>>   channel_gpu;
 #endif
 	std::unique_ptr<module::Channel_AWGN_LLR_prng_gpu<float>>   channel_gpu_prng;
@@ -523,9 +527,9 @@ int main(int argc, char** argv)
     (*m.channel)[ m.channel_task + "::CP" ] = sigma;
     (*m.modem  )[  "demodulate::CP"      ] = sigma;
 
-	// The GPU channel only ever registers a CUDA codelet, so its API is structural rather than a
-	// choice; the CPU one has no device info to set at all. The decoder registers one codelet per
-	// compiled backend, so --dec-api picks between them.
+	// The GPU channels register one codelet per backend they support, so --chn-api picks between
+	// them (channel_compute_api()); the CPU one has no device info to set at all. The decoder
+	// registers one codelet per compiled backend, so --dec-api picks between them.
 	if (p.chn_api != channel_impl::CPU)
 		(*m.channel)(m.channel_task).set_execution_device_info({channel_compute_api(p.chn_api), p.dev_id, p.platform_id}, true);
 	(*m.decoder)("decode_siho_gpu").set_execution_device_info({p.dec_api, p.dev_id, p.platform_id}, true);
@@ -797,6 +801,11 @@ void init_modules(const params &p, modules &m)
 	{
 		m.channel_hip_batched.reset(new aff3ct::module::Channel_AWGN_LLR_hiprand_batched(p.channel.get()->N, p.channel.get()->seed));
 		m.channel             = m.channel_hip_batched.get();
+	}
+	else if (p.chn_api == channel_impl::HIP) // the hipRAND codelet of the cuRAND module
+	{
+		m.channel_gpu = std::unique_ptr<module::Channel_AWGN_LLR_gpu<float>>(new aff3ct::module::Channel_AWGN_LLR_gpu<float> (p.channel.get()->N, p.channel.get()->seed, p.dev_id, p.platform_id));
+		m.channel     = m.channel_gpu.get();
 	}
 	else
 #endif

@@ -7,7 +7,12 @@
 #include <memory>
 
 #include <aff3ct.hpp>
+#ifdef DECODER_CUDA
 #include "Cuda/Channel_AWGN_LLR_cuda.hpp"
+#endif
+#ifdef DECODER_HIP
+#include "Hip/Channel_AWGN_LLR_hiprand_hip.hpp"
+#endif
 
 namespace aff3ct
 {
@@ -23,6 +28,15 @@ namespace module
 		}
 	}
 
+/**
+ * AWGN channel running on the GPU with the vendor generator: cuRAND on CUDA (--chn-api CUDA), hipRAND on HIP
+ * (--chn-api HIP). Both draw from XORWOW states, one per pair of samples, kept on the device from call to call.
+ *
+ * Like Channel_AWGN_LLR_prng_gpu and Decoder_LDPC_BP_flooding_gpu, the module registers one codelet per compiled
+ * backend on its single task, and the caller picks one with set_execution_device_info() (see --chn-api). Same task
+ * ("add_noise_gpu") and sockets (CP/X_N/Y_N) as Channel_AWGN_LLR_prng_gpu, whose Philox generator runs on HIP
+ * (--chn-api HIP_PRNG), SYCL and Vulkan.
+ */
 template <typename R = float>
 class Channel_AWGN_LLR_gpu : public spu::module::Stateful, public spu::tools::Interface_set_seed
 {
@@ -36,7 +50,12 @@ protected:
 	size_t total_size;
 	int seed;
 	std::vector<R> noised_data;  // vector of the noise applied to the signal
+#ifdef DECODER_CUDA
 	Cuda_channel* cuda_handler;
+#endif
+#ifdef DECODER_HIP
+	sp_hip::Hip_channel* hip_handler;
+#endif
 	int dev_id, platform_id;
 
 public:

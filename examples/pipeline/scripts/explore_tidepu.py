@@ -92,8 +92,8 @@ CHAINS = {
 }
 VARIANTS = ("nonbatched", "batched", "loop")
 DEFAULT_VARIANTS = ["nonbatched", "batched"]
-CHN_APIS = ("CPU", "CUDA", "CUDA_BATCHED", "HIP_PRNG", "HIP_BATCHED", "SYCL_PRNG", "SYCL_BATCHED", "VULKAN_PRNG",
-            "VULKAN_BATCHED")
+CHN_APIS = ("CPU", "CUDA", "CUDA_BATCHED", "HIP", "HIP_PRNG", "HIP_BATCHED", "SYCL_PRNG", "SYCL_BATCHED",
+            "VULKAN_PRNG", "VULKAN_BATCHED")
 DISPATCH_BACKENDS = {"CUDA", "HIP", "VULKAN"}  # the backends with a cached path (Device_interface.hpp)
 
 FEATURES = ("fusion", "dispatch", "async", "wait")
