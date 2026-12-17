@@ -20,6 +20,7 @@ struct params
     float  ebn0      = 2.40f; // SNR value
     float  R;                  // code rate (R=K/N)
     bool   stats     = true;  // --no-stats: no per-task statistics (they keep the GPU tasks synchronous and unfused)
+    size_t pip_buffers = 3;   // --pip-buffers: slots of every inter-stage synchronization buffer, one firing per slot
 
     std::unique_ptr<factory::Source          > source;
     std::unique_ptr<factory::Codec_LDPC      > codec;
@@ -158,14 +159,31 @@ void init_params(int argc, char** argv, params &p)
                                                    p.channel .get(), p.monitor.get(), p.sink .get(),
                                                    p.terminal.get()                                  };
 
-    // '--no-stats' is not a factory argument: it is taken out before the AFF3CT parser, which would report it as
-    // unknown
+    // '--no-stats' and '--pip-buffers' are not factory arguments: they are taken out before the AFF3CT parser, which
+    // would report them as unknown
     std::vector<char*> args(argv, argv + argc);
     for (size_t i = 1; i < args.size(); i++)
         if (std::strcmp(args[i], "--no-stats") == 0)
         {
             p.stats = false;
             args.erase(args.begin() + i);
+            break;
+        }
+    for (size_t i = 1; i < args.size(); i++)
+        if (std::strcmp(args[i], "--pip-buffers") == 0)
+        {
+            const std::string raw = (i + 1 < args.size()) ? args[i + 1] : "";
+            size_t consumed = 0;
+            long value = 0;
+            try { value = std::stol(raw, &consumed); }
+            catch (const std::exception&) { consumed = 0; }
+            if (consumed == 0 || consumed != raw.size() || value < 1) // StreamPU's adaptors throw on an empty buffer
+            {
+                std::cerr << "(EE) '--pip-buffers' expects an integer >= 1 (got '" << raw << "')." << std::endl;
+                std::exit(1);
+            }
+            p.pip_buffers = (size_t)value;
+            args.erase(args.begin() + i, args.begin() + i + 2);
             break;
         }
 
@@ -177,6 +195,8 @@ void init_params(int argc, char** argv, params &p)
         std::cout << "  --no-stats  Do not collect nor print the per-task statistics (with them, StreamPU keeps"
                   << std::endl;
         std::cout << "              the GPU tasks synchronous and unfused)" << std::endl;
+        std::cout << "  --pip-buffers <int>  Slots of each inter-stage synchronization buffer, one firing per slot [3]"
+                  << std::endl;
         cp.print_warnings();
         cp.print_errors  ();
         std::exit(1);
@@ -185,6 +205,7 @@ void init_params(int argc, char** argv, params &p)
     std::cout << "# Simulation parameters: " << std::endl;
     tools::Header::print_parameters(params_list); // display the headers (= print the AFF3CT parameters on the screen)
     std::cout << "# Task statistics: " << (p.stats ? "on" : "off") << std::endl;
+    std::cout << "# Pipeline buffer slots: " << p.pip_buffers << std::endl;
     std::cout << "#" << std::endl;
     cp.print_warnings();
 
@@ -220,7 +241,7 @@ void init_utils(const params &p, const modules &m, utils &u)
             .set_n_threads(1)) //                                               run on a single thread (NO replication)
         // ------------------------------------------------------------------------------------------------------------
         .configure_interstage_synchro(spu::tools::Pipeline_builder::Synchro_builder() // ---------- INTER-STAGE 0 <-> 1
-            .set_buffer_size(3) //                                                          synchronization buffer size
+            .set_buffer_size(p.pip_buffers) //                                                            --pip-buffers
             .set_active_waiting(false)) //                                          passive waiting for synchronization
         // ------------------------------------------------------------------------------------------------------------
         .add_stage(spu::tools::Pipeline_builder::Stage_builder() // ------------------------------------------- STAGE 1
@@ -229,7 +250,7 @@ void init_utils(const params &p, const modules &m, utils &u)
             .set_n_threads(8)) //          can run on a multiple threads (with replication)
         // ------------------------------------------------------------------------------------------------------------
         .configure_interstage_synchro(spu::tools::Pipeline_builder::Synchro_builder() // ---------- INTER-STAGE 1 <-> 2
-            .set_buffer_size(3) //                                                          synchronization buffer size
+            .set_buffer_size(p.pip_buffers) //                                                            --pip-buffers
             .set_active_waiting(false)) //                                          passive waiting for synchronization
         .add_stage(spu::tools::Pipeline_builder::Stage_builder() // ------------------------------------------- STAGE 2
             .set_first_tasks({&(*m.monitor)("check_errors"), //                            two first tasks of the stage

@@ -245,6 +245,10 @@ static void print_gpu_options_help()
     for (size_t i = 0; i < n_stages; i++)
         std::cout << "                      " << i << ": " << stage_names[i] << std::endl;
     std::cout << "                    Widening a stage replicates its modules, one per thread"       << std::endl;
+    std::cout << "  --pip-buffers <int>  Slots of each inter-stage synchronization buffer   [3]"
+              << std::endl;
+    std::cout << "                    One firing per slot: how many firings a stage can hand"       << std::endl;
+    std::cout << "                    over before the next stage takes them (at least 1)"           << std::endl;
     std::cout << "  --snr-min  <flt>  First Eb/N0 (dB) of the sweep                          [5.40]"
               << std::endl;
     std::cout << "  --snr-max  <flt>  Sweep runs while Eb/N0 < this value (dB)               [5.41]"
@@ -393,6 +397,9 @@ struct params
     // a stage clones its modules, so a GPU stage widened here gets one handler -- and one stream --
     // per thread.
     std::vector<int> pip_threads = { 1, 4, 1, 1, 1 };
+    // --pip-buffers: slots of every inter-stage synchronization buffer (Synchro_builder::set_buffer_size), one
+    // firing per slot.
+    int pip_buffers = 3;
 
     float  ebn0      = 5.40f; // SNR value (single point, kept for reference)
     float  ebn0_min  = 5.40f; // --snr-min:  first Eb/N0 of the sweep
@@ -692,6 +699,12 @@ void init_params(int argc, char** argv, params &p)
     p.chn_api = str_to_channel_impl(chn_str, "--chn-api");
 
     p.pip_threads = extract_threads_list(args, "--pip-threads", p.pip_threads);
+    p.pip_buffers = extract_int_option(args, "--pip-buffers", p.pip_buffers);
+    if (p.pip_buffers < 1) // StreamPU's adaptors throw on an empty buffer
+    {
+        std::cerr << "(EE) '--pip-buffers' must be at least 1." << std::endl;
+        std::exit(1);
+    }
 
     p.ebn0_min  = extract_float_option(args, "--snr-min",  p.ebn0_min);
     p.ebn0_max  = extract_float_option(args, "--snr-max",  p.ebn0_max);
@@ -742,6 +755,7 @@ void init_params(int argc, char** argv, params &p)
     for (size_t i = 0; i < p.pip_threads.size(); i++)
         std::cout << (i ? "," : "") << p.pip_threads[i];
     std::cout << std::endl;
+    std::cout << "#    ** Pipeline buffer slots         = " << p.pip_buffers << std::endl;
     std::cout << "#    ** SNR min  (Eb/N0, dB)          = " << p.ebn0_min  << std::endl;
     std::cout << "#    ** SNR max  (Eb/N0, dB)          = " << p.ebn0_max  << std::endl;
     std::cout << "#    ** SNR step (Eb/N0, dB)          = " << p.ebn0_step << std::endl;
@@ -901,7 +915,7 @@ void init_utils(const params &p, const modules &m, utils &u)
             .set_n_threads(p.pip_threads[0])) //                                       --pip-threads[0]
         // ------------------------------------------------------------------------------------------------------------
         .configure_interstage_synchro(spu::tools::Pipeline_builder::Synchro_builder() // ---------- INTER-STAGE 0 <-> 1
-            .set_buffer_size(3) //                                                          synchronization buffer size
+            .set_buffer_size((size_t)p.pip_buffers) //                                                    --pip-buffers
             .set_active_waiting(false)) //                                          passive waiting for synchronization
         // ------------------------------------------------------------------------------------------------------------
         .add_stage(spu::tools::Pipeline_builder::Stage_builder() // ------------------------------------------- STAGE 1
@@ -910,7 +924,7 @@ void init_utils(const params &p, const modules &m, utils &u)
             .set_n_threads(p.pip_threads[1])) //                                       --pip-threads[1]
         // ------------------------------------------------------------------------------------------------------------
         .configure_interstage_synchro(spu::tools::Pipeline_builder::Synchro_builder() // ---------- INTER-STAGE 1 <-> 2
-            .set_buffer_size(3) //                                                          synchronization buffer size
+            .set_buffer_size((size_t)p.pip_buffers) //                                                    --pip-buffers
             .set_active_waiting(false)) //                                          passive waiting for synchronization
 
 		.add_stage(spu::tools::Pipeline_builder::Stage_builder() // ------------------------------------------- STAGE 2
@@ -919,7 +933,7 @@ void init_utils(const params &p, const modules &m, utils &u)
            .set_n_threads(p.pip_threads[2])) //                                      --pip-threads[2]
        // // ------------------------------------------------------------------------------------------------------------
        	.configure_interstage_synchro(spu::tools::Pipeline_builder::Synchro_builder() // ---------- INTER-STAGE 2 <-> 3
-       	    .set_buffer_size(3) //                                                          synchronization buffer size
+       	    .set_buffer_size((size_t)p.pip_buffers) //                                                    --pip-buffers
        	    .set_active_waiting(false)) //                                          passive waiting for synchronization
 
 		.add_stage(spu::tools::Pipeline_builder::Stage_builder() // ------------------------------------------- STAGE 3
@@ -928,7 +942,7 @@ void init_utils(const params &p, const modules &m, utils &u)
            .set_n_threads(p.pip_threads[3])) //                                      --pip-threads[3]
        // // ------------------------------------------------------------------------------------------------------------
        	.configure_interstage_synchro(spu::tools::Pipeline_builder::Synchro_builder() // ---------- INTER-STAGE 3 <-> 4
-       	    .set_buffer_size(3) //                                                          synchronization buffer size
+       	    .set_buffer_size((size_t)p.pip_buffers) //                                                    --pip-buffers
        	    .set_active_waiting(false)) //                                          passive waiting for synchronization
         // ------------------------------------------------------------------------------------------------------------
         .add_stage(spu::tools::Pipeline_builder::Stage_builder() // ------------------------------------------- STAGE 4
