@@ -1,0 +1,45 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "cpu",
+      "displayName": "CPU only",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "DECODER_CUDA": "OFF",
+        "DECODER_HIP": "OFF",
+        "DECODER_SYCL": "OFF",
+        "DECODER_VULKAN": "OFF"
+      }
+    },
+    {
+      "name": "cuda",
+      "displayName": "CUDA (compute capability 8.9), with any C++17 compiler",
+      "inherits": "cpu",
+      "cacheVariables": {
+        "DECODER_CUDA": "ON",
+        "CUDA_ARCH": "89"
+      }
+    },
+    {
+      "name": "nvidia",
+      "displayName": "CUDA, Vulkan and SYCL on an NVIDIA GPU, with Intel's clang++ in /opt/llvm",
+      "inherits": "cuda",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "/opt/llvm/build/bin/clang++",
+        "DECODER_VULKAN": "ON",
+        "DECODER_SYCL": "ON",
+        "SYCL_BACKEND": "spir64,nvptx64-nvidia-cuda"
+      }
+    },
+    {
+      "name": "hip",
+      "displayName": "HIP on an AMD GPU (add -DHIP_ARCH=<gfx...>)",
+      "inherits": "cpu",
+      "cacheVariables": {
+        "DECODER_HIP": "ON"
+      }
+    }
+  ]
+}

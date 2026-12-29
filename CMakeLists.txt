@@ -1,185 +1,208 @@
+# Builds StreamPU, AFF3CT and the pipeline executables in a single build tree:
+#
+#     cmake -S . -B build -DDECODER_CUDA=ON -DCUDA_ARCH=89
+#     cmake --build build -j 16
+#
+# The options below are the only ones to set: those of StreamPU and AFF3CT are deduced from them. See build.md, and
+# CMakePresets.json for ready-made configurations.
 cmake_minimum_required(VERSION 3.18)
-cmake_policy(SET CMP0054 NEW)
 
-option(DECODER_CUDA "Enabling Nvidia CUDA of LDPC decoder" OFF)
-option(DECODER_HIP "Enabling Nvidia HIP of LDPC decoder" OFF)
-option(DECODER_SYCL "Enabling SYCL of LDPC decoder" OFF)
-option(DECODER_VULKAN "Enabling Vulkan of LDPC decoder" OFF)
+# ---------------------------------------------------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------------------------------------------------
+option(DECODER_CUDA   "Enable the CUDA channels and LDPC decoders"   OFF)
+option(DECODER_HIP    "Enable the HIP channels and LDPC decoders"    OFF)
+option(DECODER_SYCL   "Enable the SYCL channels and LDPC decoders"   OFF)
+option(DECODER_VULKAN "Enable the Vulkan channels and LDPC decoders" OFF)
 
-set(PROJECT_LANGUAGES CXX)
+# The GPU architectures are asked for rather than detected: on a cluster, the machine that builds is often not the one
+# with the GPU.
+set(CUDA_ARCH "" CACHE STRING "Compute capability of the NVIDIA GPU without the dot, e.g. 89")
+set(HIP_ARCH "" CACHE STRING "AMD GPU architecture(s), e.g. gfx90a or \"gfx90a;gfx942\"")
+set(SYCL_COMPILER "oneapi" CACHE STRING "SYCL implementation of CMAKE_CXX_COMPILER: oneapi or acpp")
+set(SYCL_BACKEND "" CACHE STRING "oneAPI -fsycl-targets, e.g. nvptx64-nvidia-cuda (SYCL_COMPILER=oneapi only)")
 
-# Jetson / Tegra (integrated GPU): socket memory must be HOST, not MANAGED.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
-    set(TEGRA_MODEL "")
-    if(EXISTS "/proc/device-tree/model")
-        file(READ "/proc/device-tree/model" TEGRA_MODEL LIMIT 256)
+set(AFF3CT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/lib/aff3ct")
+set(SPU_SOURCE_DIR "${AFF3CT_SRC}/lib/streampu" CACHE PATH "StreamPU sources to build with")
+
+# Defaults that apply to StreamPU, AFF3CT and the project alike
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+set(CMAKE_CXX_FLAGS "-Wall -funroll-loops -march=native" CACHE STRING "C++ flags")
+
+project(pipeline CXX)
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Backends: checks and languages
+# ---------------------------------------------------------------------------------------------------------------------
+if(DECODER_CUDA)
+    if(NOT CUDA_ARCH)
+        message(FATAL_ERROR "pipeline - DECODER_CUDA needs -DCUDA_ARCH=<sm>, e.g. 89 for the compute capability 8.9 "
+                            "(`nvidia-smi --query-gpu=compute_cap --format=csv,noheader` on the machine that runs).")
     endif()
-    if(EXISTS "/etc/nv_tegra_release" OR TEGRA_MODEL MATCHES "Orin|Xavier|Tegra|Jetson")
-        message(WARNING "pipeline - integrated Tegra GPU: fix the socket memory type to HOST "
-                        "(StreamPU's SYCL backend uses MANAGED and will crash).")
+    set(CMAKE_CUDA_ARCHITECTURES "${CUDA_ARCH}")
+    enable_language(CUDA)
+endif()
+
+if(DECODER_HIP)
+    # Left unset, the compiler embeds code for its default target only (gfx906), and on any other GPU every launch fails
+    # with "invalid device function".
+    if(NOT HIP_ARCH)
+        message(FATAL_ERROR "pipeline - DECODER_HIP needs -DHIP_ARCH=<gfx...>, the architecture of the GPU the binary "
+                            "will run on (see `rocminfo | grep gfx` on that machine).")
+    endif()
+    set(CMAKE_HIP_ARCHITECTURES "${HIP_ARCH}")
+    enable_language(HIP)
+endif()
+
+if(DECODER_SYCL)
+    # SYCL is not a CMake language: CMAKE_CXX_COMPILER itself has to be a SYCL compiler.
+    if(SYCL_COMPILER STREQUAL "oneapi")
+        if(NOT SYCL_BACKEND)
+            message(FATAL_ERROR "pipeline - SYCL_COMPILER=oneapi needs -DSYCL_BACKEND=<targets>, "
+                                "e.g. nvptx64-nvidia-cuda.")
+        endif()
+        set(sycl_flags -fsycl -fsycl-targets=${SYCL_BACKEND})
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag(-fsycl CXX_COMPILER_HAS_SYCL)
+        if(NOT CXX_COMPILER_HAS_SYCL)
+            message(FATAL_ERROR "pipeline - ${CMAKE_CXX_COMPILER} is not a SYCL compiler: set CMAKE_CXX_COMPILER to "
+                                "Intel's clang++ (or icpx).")
+        endif()
+    elseif(SYCL_COMPILER STREQUAL "acpp")
+        set(sycl_flags --acpp-targets=generic)
+    else()
+        message(FATAL_ERROR "pipeline - unknown SYCL_COMPILER '${SYCL_COMPILER}': expected 'oneapi' or 'acpp'.")
+    endif()
+
+    # The SYCL link goes through temporary objects in /tmp. Taken as dependencies from the linker's list of inputs, they
+    # would make every build relink the executables.
+    set(CMAKE_LINK_DEPENDS_USE_LINKER OFF)
+
+    # Jetson / Tegra (integrated GPU): socket memory must be HOST, not MANAGED.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
+        set(tegra_model "")
+        if(EXISTS "/proc/device-tree/model")
+            file(READ "/proc/device-tree/model" tegra_model LIMIT 256)
+        endif()
+        if(EXISTS "/etc/nv_tegra_release" OR tegra_model MATCHES "Orin|Xavier|Tegra|Jetson")
+            message(WARNING "pipeline - integrated Tegra GPU: fix the socket memory type to HOST "
+                            "(StreamPU's SYCL backend uses MANAGED and will crash).")
+        endif()
     endif()
 endif()
 
-# ---------------------------------------------------------------------------
-# -fsycl must not be a global flag.
-#
-# It turns on a second, SPIR-V device compilation pass over *every* translation unit it is
-# applied to. Any TU that includes aff3ct.hpp transitively pulls in MIPP, and on aarch64 MIPP
-# includes <arm_neon.h>: the device target (spir64) has no Neon vector types, so clang aborts
-# while mangling them —
-#     unexpected Neon vector element type
-#     UNREACHABLE executed at .../clang/lib/AST/ItaniumMangle.cpp
-# which is what a Jetson Orin AGX build hits on obj-module.
-#
-# Nothing outside obj-sycl needs the flag at compile time: StreamPU's SYCL headers are all
-# guarded by SYCL_LANGUAGE_VERSION, and the SYCL handlers in include/Sycl only forward-declare
-# spu::executor::SYCL_executor. obj-sycl gets -fsycl from its own target_compile_options below,
-# and the executables get it at link time from their target_link_options, so stripping it here
-# loses nothing.
-# ---------------------------------------------------------------------------
+# -fsycl must not be a global flag: it adds a device compilation pass to every translation unit, and on aarch64 clang
+# crashes on those that include aff3ct.hpp (MIPP pulls in <arm_neon.h>, and the SPIR-V target has no Neon types). Only
+# obj-sycl gets it at compile time, and the executables at link time.
 if(CMAKE_CXX_FLAGS MATCHES "-fsycl")
     string(REGEX REPLACE "-fsycl(-targets=[^ ]*)?" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
     string(STRIP "${CMAKE_CXX_FLAGS}" CMAKE_CXX_FLAGS)
-    message(STATUS "pipeline - stripped '-fsycl' from CMAKE_CXX_FLAGS; it is applied per-target "
-                   "instead (obj-sycl at compile time, the executables at link time)")
+    message(STATUS "pipeline - '-fsycl' removed from CMAKE_CXX_FLAGS: it is applied to the SYCL sources only")
 endif()
 
-# ---------------------------------------------------------------------------
-# CUDA object library — compiled separately so NVCC flags are isolated
-# ---------------------------------------------------------------------------
-
-# Creating the object file for modules
-file(GLOB_RECURSE module_source_files ${CMAKE_CURRENT_SOURCE_DIR}/src/Module/*)
-add_library(obj-module OBJECT ${module_source_files})
-target_include_directories(obj-module PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/Module/Channel)
-target_include_directories(obj-module PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/Module/Decoder_gpu)
-set_target_properties(obj-module PROPERTIES
-    POSITION_INDEPENDENT_CODE ON 
-)
-target_link_libraries(obj-module PUBLIC aff3ct::aff3ct-static-lib)
-
-
-if(DECODER_CUDA)
-    list(APPEND PROJECT_LANGUAGES CUDA)
-    file(GLOB_RECURSE cuda_source_files ${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/*)
-    add_library(obj-cuda OBJECT ${cuda_source_files})
-    target_include_directories(obj-cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/Cuda)
-    set_target_properties(obj-cuda PROPERTIES
-        POSITION_INDEPENDENT_CODE ON 
-    )
-    target_link_libraries(obj-cuda PUBLIC aff3ct::aff3ct-static-lib)
-
-    # --- ADDED: Guard definitions for CUDA targets ---
-    target_compile_definitions(obj-cuda PRIVATE DECODER_CUDA)
-    target_compile_definitions(obj-module PRIVATE DECODER_CUDA)
-endif()
-
-
-if(DECODER_HIP)
-    # The AMD GPU architecture(s) the HIP kernels are compiled for -- required, as StreamPU requires
-    # its own HIP_ARCH. Left unset, the compiler embeds code for its default target only (gfx906), and
-    # on any other GPU every launch fails with "invalid device function": the runtime finds no code
-    # object matching the device. Detection at configure time is no substitute, since on a cluster the
-    # machine that builds is often not the one with the GPU. Use the value `rocminfo | grep gfx`
-    # prints on the machine that runs, e.g. -DHIP_ARCH=gfx90a, or -DHIP_ARCH="gfx90a;gfx942" to cover
-    # several. It should match the HIP_ARCH StreamPU was built with.
-    set(HIP_ARCH "" CACHE STRING "AMD GPU architecture(s) for the HIP kernels, e.g. gfx90a or \"gfx90a;gfx942\"")
-    if(HIP_ARCH STREQUAL "")
-        message(FATAL_ERROR "pipeline - DECODER_HIP needs -DHIP_ARCH=<gfx...>, the architecture of the GPU "
-                            "the binary will run on (see `rocminfo | grep gfx` on that machine).")
-    endif()
-
-    file(GLOB_RECURSE hip_source_files ${CMAKE_CURRENT_SOURCE_DIR}/src/hip/*)
-    # Stated rather than inferred from the .hip extension, as StreamPU does for its own HIP sources:
-    # HIP_ARCHITECTURES below only reaches sources compiled as HIP.
-    set_source_files_properties(${hip_source_files} PROPERTIES LANGUAGE HIP)
-    add_library(obj-hip OBJECT ${hip_source_files})
-    target_include_directories(obj-hip PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    # On the target itself, not through CMAKE_HIP_ARCHITECTURES: this target is created before
-    # project() enables HIP further down, so it would never pick up the variable.
-    set_target_properties(obj-hip PROPERTIES
-        POSITION_INDEPENDENT_CODE ON
-        HIP_ARCHITECTURES "${HIP_ARCH}"
-    )
-    target_link_libraries(obj-hip PUBLIC aff3ct::aff3ct-static-lib)
-    list(APPEND PROJECT_LANGUAGES HIP)
-
-    # --- ADDED: Guard definitions for HIP targets ---
-    target_compile_definitions(obj-hip PRIVATE DECODER_HIP)
-    target_compile_definitions(obj-module PRIVATE DECODER_HIP)
-endif()
-
-
-# ---------------------------------------------------------------------------
-# SYCL object library — plain C++ compiled with a SYCL-aware compiler.
-# Unlike CUDA/HIP, SYCL is not a separate CMake LANGUAGE: the whole
-# CMAKE_CXX_COMPILER must already be a SYCL compiler (icpx for oneAPI, or
-# acpp/syclcc for AdaptiveCpp), matching how StreamPU itself is configured
-# (see SPU_ENABLE_OAPI_SYCL / SPU_ENABLE_ACPP_SYCL in streampu's CMakeLists).
-# ---------------------------------------------------------------------------
-if(DECODER_SYCL)
-    set(SYCL_COMPILER "oneapi" CACHE STRING "SYCL compiler to target: oneapi or acpp")
-    set(SYCL_BACKEND "" CACHE STRING "oneAPI -fsycl-targets backend (e.g. nvptx64-nvidia-cuda), required when SYCL_COMPILER=oneapi")
-
-    file(GLOB_RECURSE sycl_source_files ${CMAKE_CURRENT_SOURCE_DIR}/src/sycl/*)
-    add_library(obj-sycl OBJECT ${sycl_source_files})
-    target_include_directories(obj-sycl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    set_target_properties(obj-sycl PROPERTIES
-        POSITION_INDEPENDENT_CODE ON
-    )
-    target_link_libraries(obj-sycl PUBLIC aff3ct::aff3ct-static-lib)
-
-    if(SYCL_COMPILER STREQUAL "oneapi")
-        if(SYCL_BACKEND STREQUAL "")
-            message(FATAL_ERROR "SYCL_BACKEND is needed for the oneAPI SYCL_COMPILER (e.g. -DSYCL_BACKEND=nvptx64-nvidia-cuda)")
-        endif()
-        # PRIVATE, not PUBLIC: the compile flag must stay on obj-sycl's own sources. PUBLIC would
-        # propagate the SPIR-V device pass to every target linking obj-sycl (the executables),
-        # whose main*.cpp include aff3ct.hpp -> MIPP -> <arm_neon.h> and would then hit the same
-        # aarch64 mangling crash described at the top of this file. The link options stay PUBLIC:
-        # linking is where -fsycl is genuinely needed downstream.
-        target_compile_options(obj-sycl PRIVATE -fsycl -fsycl-targets=${SYCL_BACKEND})
-        target_link_options(obj-sycl PUBLIC -fsycl -fsycl-targets=${SYCL_BACKEND})
-    elseif(SYCL_COMPILER STREQUAL "acpp")
-        # PRIVATE for the same reason as the oneAPI branch above.
-        target_compile_options(obj-sycl PRIVATE --acpp-targets=generic)
-        target_link_options(obj-sycl PUBLIC --acpp-targets=generic)
-    else()
-        message(FATAL_ERROR "Unknown SYCL_COMPILER '${SYCL_COMPILER}': expected 'oneapi' or 'acpp'")
-    endif()
-
-    # --- Guard definitions for SYCL targets ---
-    target_compile_definitions(obj-sycl PRIVATE DECODER_SYCL)
-    target_compile_definitions(obj-module PRIVATE DECODER_SYCL)
-endif()
-
-project(pipeline_cpu ${PROJECT_LANGUAGES})
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-set(EXECUTABLE_OUTPUT_PATH bin/)
-
+# ---------------------------------------------------------------------------------------------------------------------
+# StreamPU and AFF3CT
+# ---------------------------------------------------------------------------------------------------------------------
 set(CMAKE_THREAD_PREFER_PTHREAD ON)
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 
+# StreamPU looks for Vulkan too, but only for itself: its targets link with Vulkan::Vulkan, which has to be known here.
 if(DECODER_VULKAN)
-    # StreamPU's exported config links spu::spu-*-lib against Vulkan::Vulkan without calling
-    # find_dependency(Vulkan) itself (same issue fixed in aff3ct's own top-level CMakeLists.txt),
-    # so Vulkan must be resolved here, before StreamPU/AFF3CT are, or their imported targets fail.
     find_package(Vulkan REQUIRED)
 endif()
 
-find_package(cpptrace CONFIG 0.4.1)
-find_package(StreamPU REQUIRED)
-find_package(AFF3CT  REQUIRED)
+if(NOT EXISTS "${AFF3CT_SRC}/CMakeLists.txt" OR NOT EXISTS "${SPU_SOURCE_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "pipeline - AFF3CT or StreamPU sources not found, get them with:\n"
+                        "$ git submodule update --init --recursive")
+endif()
+if(NOT EXISTS "${SPU_SOURCE_DIR}/include/Module/Generic/Generic.hpp")
+    message(FATAL_ERROR "pipeline - the StreamPU in ${SPU_SOURCE_DIR} has no Generic module, which the batched modules "
+                        "need. Use its tidepu_generic_module branch, or the version recorded in AFF3CT:\n"
+                        "$ git submodule update --init --recursive")
+endif()
+
+# Makes the option() calls of the two libraries keep the values set here.
+set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+
+# StreamPU: static library, with the backends of the project. CUDA_ARCH and HIP_ARCH have the same name there.
+set(SPU_COMPILE_STATIC_LIB ON)
+set(SPU_COMPILE_SHARED_LIB OFF)
+set(SPU_TESTS OFF)
+set(SPU_ENABLE_CUDA ${DECODER_CUDA})
+set(SPU_ENABLE_HIP ${DECODER_HIP})
+set(SPU_ENABLE_VULKAN ${DECODER_VULKAN})
+set(SPU_ENABLE_OAPI_SYCL OFF)
+set(SPU_ENABLE_ACPP_SYCL OFF)
+if(DECODER_SYCL AND SYCL_COMPILER STREQUAL "oneapi")
+    set(SPU_ENABLE_OAPI_SYCL ON)
+    set(BACKEND "${SYCL_BACKEND}" CACHE INTERNAL "StreamPU's name for SYCL_BACKEND")
+elseif(DECODER_SYCL)
+    set(SPU_ENABLE_ACPP_SYCL ON)
+endif()
+message(STATUS "pipeline - Building StreamPU from ${SPU_SOURCE_DIR}")
+add_subdirectory("${SPU_SOURCE_DIR}" streampu EXCLUDE_FROM_ALL)
+
+# AFF3CT: static library, on top of the StreamPU above instead of its own copy.
+set(AFF3CT_COMPILE_EXE OFF)
+set(AFF3CT_COMPILE_STATIC_LIB ON)
+set(AFF3CT_COMPILE_SHARED_LIB OFF)
+set(AFF3CT_INCLUDE_SPU_LIB OFF)
+add_subdirectory("${AFF3CT_SRC}" aff3ct EXCLUDE_FROM_ALL)
+
+# No warnings from their headers when compiling the project.
+foreach(lib spu-static-lib aff3ct-static-lib)
+    get_target_property(lib_include_dirs ${lib} INTERFACE_INCLUDE_DIRECTORIES)
+    set_property(TARGET ${lib} PROPERTY INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${lib_include_dirs}")
+endforeach()
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Object libraries: the modules, and the kernels of each backend
+# ---------------------------------------------------------------------------------------------------------------------
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}/include")
+
+# What the modules and the executables share. The DECODER_* definitions have to be the same in all of them: the modules
+# have one member per compiled backend, so their layout depends on these definitions.
+add_library(pipeline-common INTERFACE)
+target_link_libraries(pipeline-common INTERFACE aff3ct-static-lib Threads::Threads)
+
+file(GLOB_RECURSE module_sources CONFIGURE_DEPENDS src/Module/*.cpp)
+add_library(obj-module OBJECT ${module_sources})
+set_target_properties(obj-module PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(obj-module PRIVATE include/Module/Channel include/Module/Decoder_gpu)
+target_link_libraries(obj-module PRIVATE pipeline-common)
+set(pipeline_objects $<TARGET_OBJECTS:obj-module>)
+
+# add_backend(<CUDA|HIP|SYCL|VULKAN> <sources>...): the object library obj-<backend>, and DECODER_<BACKEND> everywhere
+macro(add_backend api)
+    string(TOLOWER "${api}" api_lower)
+    add_library(obj-${api_lower} OBJECT ${ARGN})
+    set_target_properties(obj-${api_lower} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(obj-${api_lower} PRIVATE aff3ct-static-lib)
+    target_compile_definitions(obj-${api_lower} PRIVATE DECODER_${api})
+    target_compile_definitions(pipeline-common INTERFACE DECODER_${api})
+    list(APPEND pipeline_objects $<TARGET_OBJECTS:obj-${api_lower}>)
+endmacro()
+
+if(DECODER_CUDA)
+    file(GLOB cuda_sources CONFIGURE_DEPENDS src/cuda/*.cu)
+    add_backend(CUDA ${cuda_sources})
+    target_include_directories(obj-cuda PRIVATE include/Cuda)
+endif()
 
 if(DECODER_HIP)
-    # hipRAND, for the device API of Channel_AWGN_LLR_hiprand_batched (hiprand_kernel.h). Looked for here, after
-    # project() has enabled HIP, rather than next to obj-hip: its package config pulls in HIP's own. Only the headers
-    # are used -- the device API is header-only on both HIP platforms (rocRAND on AMD, cuRAND on NVIDIA) -- so
-    # nothing reaches the link of the executables, which take obj-hip's objects and not its link interface.
+    file(GLOB hip_sources CONFIGURE_DEPENDS src/hip/*.hip)
+    set_source_files_properties(${hip_sources} PROPERTIES LANGUAGE HIP)
+    add_backend(HIP ${hip_sources})
+
+    # hipRAND, for the device API of Channel_AWGN_LLR_hiprand_batched (hiprand_kernel.h). Only its headers are used, so
+    # it does not reach the link of the executables, which take the objects of obj-hip and not its link interface.
     find_package(hiprand CONFIG QUIET HINTS "${CMAKE_HIP_COMPILER_ROCM_ROOT}" "$ENV{ROCM_PATH}" /opt/rocm)
     if(NOT hiprand_FOUND)
         message(FATAL_ERROR "pipeline - DECODER_HIP needs hipRAND (the hipRAND channel, --chn-api HIP_BATCHED): "
@@ -188,38 +211,13 @@ if(DECODER_HIP)
     target_link_libraries(obj-hip PRIVATE hip::hiprand)
 endif()
 
-# The copies of StreamPU's adaptors between the CPU and the GPU stages (SPU_GPU_TRANSFER) are counted
-# in spu::device_interface::gpu_transfer_stats() since the TidePU branches that have them. Look for it
-# in the installed headers, so that an older StreamPU still builds: the copy report then says it has
-# nothing (see include/Module/Decoder_gpu/gpu_transfer_report.hpp).
-set(HAS_SPU_TRANSFER_STATS OFF)
-foreach(spu_target spu::spu-static-lib spu::spu-shared-lib)
-    if(TARGET ${spu_target})
-        get_target_property(spu_include_dirs ${spu_target} INTERFACE_INCLUDE_DIRECTORIES)
-        foreach(spu_include_dir ${spu_include_dirs})
-            if(EXISTS "${spu_include_dir}/Device/Gpu_batch.hpp")
-                file(STRINGS "${spu_include_dir}/Device/Gpu_batch.hpp" spu_transfer_stats REGEX "gpu_transfer_stats\\(\\)")
-                if(spu_transfer_stats)
-                    set(HAS_SPU_TRANSFER_STATS ON)
-                endif()
-            endif()
-        endforeach()
-    endif()
-endforeach()
-message(STATUS "StreamPU - Copy costs at the adaptors: ${HAS_SPU_TRANSFER_STATS}")
+if(DECODER_SYCL)
+    file(GLOB sycl_sources CONFIGURE_DEPENDS src/sycl/*.cpp)
+    add_backend(SYCL ${sycl_sources})
+    target_compile_options(obj-sycl PRIVATE ${sycl_flags})
+    target_link_options(pipeline-common INTERFACE ${sycl_flags})
+endif()
 
-# The CUDA decoder builds its kernels as one chain and hands it to StreamPU's launch(), which is
-# unconditional API now -- there is no per-kernel fallback to probe for, and no compile definition to
-# set. --gpu-dispatch chooses how that chain is issued (graph vs one-by-one) through
-# SPU_CUDA_DISPATCH_MODE; see include/Module/Decoder_gpu/gpu_dispatch_mode.hpp.
-
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
-
-# ---------------------------------------------------------------------------
-# Vulkan object library — compiles the LDPC compute shaders (.comp) to SPIR-V
-# with glslc and embeds them as C++ headers, same pattern StreamPU itself uses
-# for the Matmul module's shader (see lib/aff3ct/lib/streampu/CMakeLists.txt).
-# ---------------------------------------------------------------------------
 if(DECODER_VULKAN)
     find_program(GLSLC_EXECUTABLE glslc HINTS "$ENV{VULKAN_SDK}/bin")
     if(NOT GLSLC_EXECUTABLE)
@@ -227,185 +225,67 @@ if(DECODER_VULKAN)
                             "or make sure 'glslc' is available in the PATH")
     endif()
 
-    set(VULKAN_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/vulkan")
-    set(VULKAN_EMBED_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake")
-    set(VULKAN_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/Shaders")
-    set(VULKAN_SHADER_NAMES ldpc_clip_channel ldpc_update_cn ldpc_update_vn ldpc_hard_decision
-                            awgn_philox
-                            # batched modules (Decoder_LDPC_BP_flooding_vulkan_batched, Channel_AWGN_LLR_prng_vulkan_batched)
-                            ldpc_clip_channel_batched ldpc_update_cn_batched ldpc_update_vn_batched
-                            ldpc_hard_decision_batched philox_counter_step
-                            # frame-loop variant of the batched decoder (--dec-api VULKAN_LOOP)
-                            ldpc_clip_channel_loop ldpc_update_cn_loop ldpc_update_vn_loop
-                            ldpc_hard_decision_loop)
-    # .glsl files are not compiled on their own: they are #include'd by the .comp shaders above
-    # (GL_GOOGLE_include_directive, resolved by glslc -I). Listed here only so that editing one
-    # re-triggers the shaders that include it.
-    file(GLOB VULKAN_SHADER_INCLUDES "${VULKAN_SHADER_DIR}/*.glsl")
-    set(VULKAN_SHADER_HEADERS "")
-    foreach(shader_name ${VULKAN_SHADER_NAMES})
-        set(shader_src "${VULKAN_SHADER_DIR}/${shader_name}.comp")
-        set(shader_spv "${VULKAN_GENERATED_DIR}/${shader_name}.spv")
-        set(shader_header "${VULKAN_GENERATED_DIR}/${shader_name}_spv.hpp")
+    # Each compute shader <name>.comp is compiled to SPIR-V and embedded in the header <name>_spv.hpp. The .glsl files
+    # are only #include'd by the shaders.
+    set(shader_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/Shaders")
+    set(shader_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/vulkan")
+    set(embed_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake")
+    file(MAKE_DIRECTORY "${shader_gen_dir}")
+    file(GLOB shaders CONFIGURE_DEPENDS "${shader_dir}/*.comp")
+    file(GLOB shader_includes CONFIGURE_DEPENDS "${shader_dir}/*.glsl")
+    set(shader_headers "")
+    foreach(shader ${shaders})
+        get_filename_component(name "${shader}" NAME_WE)
+        set(spv "${shader_gen_dir}/${name}.spv")
+        set(header "${shader_gen_dir}/${name}_spv.hpp")
         add_custom_command(
-            OUTPUT "${shader_header}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${VULKAN_GENERATED_DIR}"
-            COMMAND ${GLSLC_EXECUTABLE} -I "${VULKAN_SHADER_DIR}" "${shader_src}" -o "${shader_spv}"
-            COMMAND ${CMAKE_COMMAND} -DSPV_FILE=${shader_spv} -DOUT_FILE=${shader_header}
-                    -DSYMBOL=${shader_name}_spv -P "${VULKAN_EMBED_SCRIPT}"
-            DEPENDS "${shader_src}" "${VULKAN_EMBED_SCRIPT}" ${VULKAN_SHADER_INCLUDES}
-            COMMENT "Compiling and embedding Vulkan shader ${shader_name}.comp"
+            OUTPUT "${header}"
+            COMMAND ${GLSLC_EXECUTABLE} -I "${shader_dir}" "${shader}" -o "${spv}"
+            COMMAND ${CMAKE_COMMAND} -DSPV_FILE=${spv} -DOUT_FILE=${header} -DSYMBOL=${name}_spv -P "${embed_script}"
+            DEPENDS "${shader}" "${embed_script}" ${shader_includes}
+            COMMENT "Compiling and embedding Vulkan shader ${name}.comp"
         )
-        list(APPEND VULKAN_SHADER_HEADERS "${shader_header}")
+        list(APPEND shader_headers "${header}")
     endforeach()
-    add_custom_target(pipeline-vulkan-shaders DEPENDS ${VULKAN_SHADER_HEADERS})
+    add_custom_target(pipeline-vulkan-shaders DEPENDS ${shader_headers})
 
-    file(GLOB_RECURSE vulkan_source_files ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/*.cpp)
-    add_library(obj-vulkan OBJECT ${vulkan_source_files})
-    target_include_directories(obj-vulkan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/Vulkan "${VULKAN_GENERATED_DIR}")
+    file(GLOB vulkan_sources CONFIGURE_DEPENDS src/vulkan/*.cpp)
+    add_backend(VULKAN ${vulkan_sources})
     add_dependencies(obj-vulkan pipeline-vulkan-shaders)
-    set_target_properties(obj-vulkan PROPERTIES
-        POSITION_INDEPENDENT_CODE ON
-    )
-    target_link_libraries(obj-vulkan PUBLIC aff3ct::aff3ct-static-lib Vulkan::Vulkan)
-
-    target_compile_definitions(obj-vulkan PRIVATE DECODER_VULKAN)
-    target_compile_definitions(obj-module PRIVATE DECODER_VULKAN)
+    target_include_directories(obj-vulkan PRIVATE include/Vulkan "${shader_gen_dir}")
+    target_link_libraries(obj-vulkan PRIVATE Vulkan::Vulkan)
+    target_link_libraries(pipeline-common INTERFACE Vulkan::Vulkan)
 endif()
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Executables
+# ---------------------------------------------------------------------------------------------------------------------
+# AFF3CT looks for the files named by relative paths (conf/...) in AFF3CT_CLI_PATH, then in ../share/<executable>/, and
+# for the text of its --help in ../share/aff3ct/doc/strings/. These links to its sources make AFF3CT_CLI_PATH optional.
+set(share_dir "${CMAKE_CURRENT_BINARY_DIR}/share")
+file(MAKE_DIRECTORY "${share_dir}/aff3ct/doc")
+file(CREATE_LINK "${AFF3CT_SRC}/doc" "${share_dir}/aff3ct/doc/strings" SYMBOLIC)
 
-# ---------------------------------------------------------------------------
-# Executable
-# ---------------------------------------------------------------------------
-set(link-objects $<TARGET_OBJECTS:obj-module>)
+function(add_pipeline_executable name main)
+    add_executable(${name} ${main} ${pipeline_objects})
+    target_link_libraries(${name} PRIVATE pipeline-common)
+    file(CREATE_LINK "${AFF3CT_SRC}" "${share_dir}/${name}" SYMBOLIC)
+endfunction()
 
-if(DECODER_CUDA)
-    list(APPEND link-objects $<TARGET_OBJECTS:obj-cuda>)
+add_pipeline_executable(pipeline_cpu src/main.cpp)
+add_pipeline_executable(pipeline_gpu src/main_gpu.cpp)
+add_pipeline_executable(pipeline_6st src/main_6st.cpp)
+
+# Check of the batched channels and LDPC decoders against the original modules of their backend
+if(DECODER_CUDA OR DECODER_HIP OR DECODER_SYCL OR DECODER_VULKAN)
+    add_pipeline_executable(pipeline_tidepu_check src/main_tidepu_check.cpp)
 endif()
 
-if(DECODER_HIP)
-    list(APPEND link-objects $<TARGET_OBJECTS:obj-hip>)
-endif()
-
-if(DECODER_SYCL)
-    list(APPEND link-objects $<TARGET_OBJECTS:obj-sycl>)
-endif()
-
-if(DECODER_VULKAN)
-    list(APPEND link-objects $<TARGET_OBJECTS:obj-vulkan>)
-endif()
-
-add_executable(pipeline_cpu
-    ${link-objects}
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp
-)
-
-
-add_executable(pipeline_gpu
-    ${link-objects}
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/main_gpu.cpp
-)
-
-add_executable(pipeline_6st
-    ${link-objects}
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/main_6st.cpp
-)
-
-target_include_directories(pipeline_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_include_directories(pipeline_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_include_directories(pipeline_6st PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-
-target_link_libraries(pipeline_cpu PRIVATE
-    aff3ct::aff3ct-static-lib
-    Threads::Threads
-)
-
-target_link_libraries(pipeline_gpu PRIVATE
-    aff3ct::aff3ct-static-lib
-    Threads::Threads
-)
-
-target_link_libraries(pipeline_6st PRIVATE
-    aff3ct::aff3ct-static-lib
-    Threads::Threads
-)
-
-# --- ADDED: Guard definitions for the main executable ---
-if(DECODER_CUDA)
-    target_compile_definitions(pipeline_cpu PRIVATE DECODER_CUDA)
-    target_compile_definitions(pipeline_gpu PRIVATE DECODER_CUDA)
-    target_compile_definitions(pipeline_6st PRIVATE DECODER_CUDA)
-endif()
-
-if(DECODER_HIP)
-    target_compile_definitions(pipeline_cpu PRIVATE DECODER_HIP)
-    target_compile_definitions(pipeline_gpu PRIVATE DECODER_HIP)
-    target_compile_definitions(pipeline_6st PRIVATE DECODER_HIP)
-endif()
-
-if(DECODER_SYCL)
-    target_compile_definitions(pipeline_cpu PRIVATE DECODER_SYCL)
-    target_compile_definitions(pipeline_gpu PRIVATE DECODER_SYCL)
-    target_compile_definitions(pipeline_6st PRIVATE DECODER_SYCL)
-    target_link_libraries(pipeline_cpu PRIVATE obj-sycl)
-    target_link_libraries(pipeline_gpu PRIVATE obj-sycl)
-    target_link_libraries(pipeline_6st PRIVATE obj-sycl)
-    if(SYCL_COMPILER STREQUAL "oneapi")
-        target_link_options(pipeline_cpu PRIVATE -fsycl -fsycl-targets=${SYCL_BACKEND})
-        target_link_options(pipeline_gpu PRIVATE -fsycl -fsycl-targets=${SYCL_BACKEND})
-        target_link_options(pipeline_6st PRIVATE -fsycl -fsycl-targets=${SYCL_BACKEND})
-    elseif(SYCL_COMPILER STREQUAL "acpp")
-        target_link_options(pipeline_cpu PRIVATE --acpp-targets=generic)
-        target_link_options(pipeline_gpu PRIVATE --acpp-targets=generic)
-        target_link_options(pipeline_6st PRIVATE --acpp-targets=generic)
-    endif()
-endif()
-
-if(DECODER_VULKAN)
-    target_compile_definitions(pipeline_cpu PRIVATE DECODER_VULKAN)
-    target_compile_definitions(pipeline_gpu PRIVATE DECODER_VULKAN)
-    target_compile_definitions(pipeline_6st PRIVATE DECODER_VULKAN)
-    target_link_libraries(pipeline_cpu PRIVATE Vulkan::Vulkan)
-    target_link_libraries(pipeline_gpu PRIVATE Vulkan::Vulkan)
-    target_link_libraries(pipeline_6st PRIVATE Vulkan::Vulkan)
-endif()
-
-# the copy report of the GPU pipelines (see above, after find_package(StreamPU))
+# StreamPU counts the copies of its adaptors between the CPU and the GPU stages (SPU_GPU_TRANSFER) in
+# spu::device_interface::gpu_transfer_stats(), since the TidePU branches that have them. With an older StreamPU, the
+# copy report of the GPU pipelines says it has nothing (see include/Module/Decoder_gpu/gpu_transfer_report.hpp).
+file(STRINGS "${SPU_SOURCE_DIR}/include/Device/Gpu_batch.hpp" HAS_SPU_TRANSFER_STATS REGEX "gpu_transfer_stats\\(\\)")
 if(HAS_SPU_TRANSFER_STATS)
     target_compile_definitions(pipeline_gpu PRIVATE HAS_SPU_TRANSFER_STATS)
     target_compile_definitions(pipeline_6st PRIVATE HAS_SPU_TRANSFER_STATS)
-endif()
-
-# ---------------------------------------------------------------------------
-# Check of the batched channels and LDPC decoders against the original modules, for each backend that has them
-# (CUDA, HIP, SYCL, Vulkan)
-# ---------------------------------------------------------------------------
-if(DECODER_CUDA OR DECODER_HIP OR DECODER_SYCL OR DECODER_VULKAN)
-    add_executable(pipeline_tidepu_check
-        ${link-objects}
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/main_tidepu_check.cpp
-    )
-    target_include_directories(pipeline_tidepu_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(pipeline_tidepu_check PRIVATE
-        aff3ct::aff3ct-static-lib
-        Threads::Threads
-    )
-    # Every enabled backend, as for the other executables: the original modules it includes have one member per
-    # compiled backend, so their layout has to match the one obj-module was compiled with.
-    foreach(backend DECODER_CUDA DECODER_HIP DECODER_SYCL DECODER_VULKAN)
-        if(${backend})
-            target_compile_definitions(pipeline_tidepu_check PRIVATE ${backend})
-        endif()
-    endforeach()
-    if(DECODER_SYCL)
-        target_link_libraries(pipeline_tidepu_check PRIVATE obj-sycl)
-        if(SYCL_COMPILER STREQUAL "oneapi")
-            target_link_options(pipeline_tidepu_check PRIVATE -fsycl -fsycl-targets=${SYCL_BACKEND})
-        elseif(SYCL_COMPILER STREQUAL "acpp")
-            target_link_options(pipeline_tidepu_check PRIVATE --acpp-targets=generic)
-        endif()
-    endif()
-    if(DECODER_VULKAN)
-        target_link_libraries(pipeline_tidepu_check PRIVATE Vulkan::Vulkan)
-    endif()
 endif()

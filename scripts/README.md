@@ -11,14 +11,13 @@ The full option list is always available with:
 scripts/explore_tidepu.py --help
 ```
 
-All commands below are run from `examples/pipeline/`.
+All commands below are run from the root of the repository.
 
 ## Requirements
 
 - Python 3.8 or later (standard library only).
-- A `pipeline_6st` binary built with the decoder APIs you want to test. By default the script uses the
-  first one it finds in `build/bin/`, `build-generic/bin/` and `build_tidepu/bin/`. Use `--bin` to
-  choose another one.
+- A `pipeline_6st` binary built with the decoder APIs you want to test. By default the script uses
+  `build/bin/pipeline_6st`. Use `--bin` to choose another one.
 - An AFF3CT folder whose `conf/enc/LDPC/5G/` holds the 5G LDPC generator matrices. The script uses
   `--cli-path`, then `$AFF3CT_CLI_PATH`, then `<repo>/lib/aff3ct`.
 
@@ -313,7 +312,7 @@ scripts/explore_tidepu.py --api HIP --frames-min 8 --frames-max 64 --max-replica
 [`explore_tidepu.sbatch`](explore_tidepu.sbatch) runs the script as an exclusive one-node job. To use it:
 
 1. Edit the `exec python3 …` line at the end and the `#SBATCH` header: partition, `--time`.
-2. Submit it from `examples/pipeline/`:
+2. Submit it from the root of the repository:
 
    ```bash
    sbatch scripts/explore_tidepu.sbatch

@@ -74,7 +74,6 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PIPELINE_DIR = SCRIPT_DIR.parent
-REPO_ROOT = PIPELINE_DIR.parent.parent
 
 STAGE_NAMES = ("generate", "encode -> modulate", "add_noise", "demodulate -> depuncture", "decode_siho_gpu",
                "check_errors + send_count")
@@ -285,7 +284,7 @@ def parse_args(argv):
                    "They take the tasks out of the asynchronous stages: async then changes nothing")
 
     g = p.add_argument_group("files")
-    g.add_argument("--bin", type=Path, help="pipeline_6st binary [first of build, build-generic, build_tidepu]")
+    g.add_argument("--bin", type=Path, help="pipeline_6st binary [build/bin/pipeline_6st]")
     g.add_argument("--cli-path", type=Path, help="AFF3CT_CLI_PATH [$AFF3CT_CLI_PATH, else <repo>/lib/aff3ct]")
     g.add_argument("--out", type=Path, help="output folder [./tidepu_explore/<API>_<date>]")
     g.add_argument("--resume", action="store_true", help="skip the runs already 'ok' in --out/results.csv")
@@ -398,11 +397,10 @@ def backend(api):
 def find_binary(given):
     if given is not None:
         return given.resolve()
-    for build in ("build", "build-generic", "build_tidepu"):
-        candidate = PIPELINE_DIR / build / "bin" / "pipeline_6st"
-        if candidate.is_file():
-            return candidate
-    sys.exit(f"(EE) no pipeline_6st in {PIPELINE_DIR}/{{build,build-generic,build_tidepu}}/bin: use --bin")
+    candidate = PIPELINE_DIR / "build" / "bin" / "pipeline_6st"
+    if candidate.is_file():
+        return candidate
+    sys.exit(f"(EE) no pipeline_6st in {PIPELINE_DIR}/build/bin: build it (see build.md) or use --bin")
 
 
 def binary_help(binary, base_env):
@@ -761,7 +759,7 @@ def main():
     base_env = {k: v for k, v in os.environ.items() if k not in CLEARED_ENV}
     dropped = sorted(k for k in os.environ if k in CLEARED_ENV)
     cli_path = a.cli_path or (Path(os.environ["AFF3CT_CLI_PATH"]) if "AFF3CT_CLI_PATH" in os.environ
-                              else REPO_ROOT / "lib" / "aff3ct")
+                              else PIPELINE_DIR / "lib" / "aff3ct")
     if not (cli_path / "conf").is_dir():
         print(f"(WW) AFF3CT_CLI_PATH={cli_path} has no 'conf' folder: the LDPC matrices may not be found",
               file=sys.stderr)

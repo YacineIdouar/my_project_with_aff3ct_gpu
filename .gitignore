@@ -31,4 +31,8 @@ scripts/abi/db.json
 scripts/abi/db_summary.txt
 
 __pycache__/
-cmake/
+
+CMakeUserPresets.json
+/lib/*_install/
+/tidepu_explore/
+tidepu_explore_*.log
