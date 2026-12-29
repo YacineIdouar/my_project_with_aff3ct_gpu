@@ -1,46 +1,33 @@
-# Using AFF3CT as a library for your codes
+# How to compile this example
 
-[![pipeline status](https://gitlab.com/aff3ct/my_project_with_aff3ct/badges/master/pipeline.svg)](https://gitlab.com/aff3ct/my_project_with_aff3ct/pipelines)
+Make sure to have done the instructions from the `README.md` file at the root of 
+this repository before doing this. AFF3CT should have been compiled before doing 
+the following.
 
-This repository contains some simple code examples. It helps to understand how 
-to use the AFF3CT library in your code. The first step is to compile AFF3CT into 
-a library.
-
-Get the AFF3CT library:
+Compile the code on Linux/MacOS/MinGW/WSL:
 
 ```bash
-git submodule update --init --recursive
-```
-
-Compile the library on Linux/MacOS/MinGW/WSL:
-
-```bash
-cd lib/aff3ct
 mkdir build
 cd build
 cmake .. -G"Unix Makefiles" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-Wall -funroll-loops -march=native" \
-           -DAFF3CT_COMPILE_EXE="OFF" -DAFF3CT_COMPILE_STATIC_LIB="ON" -DAFF3CT_COMPILE_SHARED_LIB="ON"
-cmake --build . -j 10
-cmake --install . --prefix ../../../aff3ct_install
-ln -sfn ../../../aff3ct_install/lib/cmake/aff3ct-* ../../../aff3ct_install/lib/cmake/aff3ct
+         -DAFF3CT_DIR=$(pwd)/../../../aff3ct_install/lib/cmake/aff3ct \
+         -Dcpptrace_DIR=$(pwd)/../../../aff3ct_install/lib/cmake/cpptrace
+cmake --build . -j 1
 ```
 
-Now the AFF3CT library has been built in the `lib/aff3ct/build` folder.
+The source code of this mini project is in `src/main.cpp`.
+The compiled binary is in `build/bin/my_project`.
 
-The source codes of the examples are in the `examples/` folder.
-You can go in this folder to see the next steps.
+Example of command lines for transferring a file with this example:
 
-> [!note]
-> Those examples are documented 
-> [here](https://aff3ct.readthedocs.io/en/latest/user/library/examples.html).
+```bash
+./bin/my_project -K 1023 -N 1023 --src-type USER_BIN --src-no-reset --chn-implem FAST --chn-type AWGN --snk-type USER_BIN --src-path <INPUT_FILE>   --snk-path <OUTPUT_FILE>
+./bin/my_project -K 1023 -N 1023 --src-type USER_BIN --src-no-reset --chn-implem FAST --chn-type AWGN --snk-type USER_BIN --src-path CMakeCache.txt --snk-path CMakeCache.rx1.txt
+./bin/my_project -K  128 -N 1024 --src-type USER_BIN --src-no-reset --chn-implem FAST --chn-type AWGN --snk-type USER_BIN --src-path CMakeCache.txt --snk-path CMakeCache.rx2.txt
+```
 
 > [!warning]
-> If you are encountering some problems with
-> [`cpptrace`](https://github.com/jeremy-rifkin/cpptrace) (typically when you 
-> try to compile an example), you can simply disable it by adding 
-> `-DSPU_STACKTRACE="OFF"` in the previous `cmake` command line as follow:
-> ```bash
-> cmake .. -G"Unix Makefiles" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-Wall -funroll-loops -march=native" \
->           -DAFF3CT_COMPILE_EXE="OFF" -DAFF3CT_COMPILE_STATIC_LIB="ON" -DAFF3CT_COMPILE_SHARED_LIB="ON" \
->           -DSPU_STACKTRACE="OFF"
-> ```
+> If you are encountering some problems with 
+> [`cpptrace`](https://github.com/jeremy-rifkin/cpptrace), try to compile AFF3CT
+> and StreamPU without linking with it (see the `-DSPU_STACKTRACE="OFF"` 
+> option). Please refer to the README at the root of this repository.
