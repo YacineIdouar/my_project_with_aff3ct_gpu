@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono> // before streampu.hpp on purpose, see below
+#include <cstddef>
 #include <cstdint>
 
 // StreamPU's Device/Hip/Hip_executor.hpp uses std::chrono (launch_overhead) without including
@@ -48,9 +49,12 @@ private:
 	std::atomic<unsigned long long> call_counter;
 
 	// The counter the kernel reads, as two words: 'd_ctr' on the device, passed to every launch as
-	// the same pointer, and 'h_ctr' a pinned host staging copy it is refreshed from before each
-	// launch. Pinned so the asynchronous copy reads stable memory. Allocated on the first add_noise(),
-	// on dev_id.
+	// the same pointer, and 'h_ctr' the pinned host memory it is refreshed from before each launch.
+	// 'h_ctr' is a ring of N_COUNTERS counters, and each launch writes the next one: in an asynchronous
+	// stage (SPU_GPU_ASYNC=1) a launch does not wait, so the GPU may not have copied the counters of
+	// the previous frames yet. A pipeline has at most as many frames in flight as its buffers have
+	// slots, far fewer than N_COUNTERS. Allocated on the first add_noise(), on dev_id.
+	static constexpr size_t N_COUNTERS = 1024;
 	uint32_t* d_ctr = nullptr;
 	uint32_t* h_ctr = nullptr;
 

@@ -132,13 +132,14 @@ sp_hip::Hip_channel_prng::add_noise(const float* d_x,
     const int active_threads = (n_samples + SAMPLES_PER_THREAD - 1) / SAMPLES_PER_THREAD;
     const int blocks         = (active_threads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
 
-    // Two words on each side, allocated once. The device is set explicitly: this runs on a pipeline
-    // worker thread, not the one that built the handler, and the allocation must land on dev_id.
+    // Allocated once: two words on the device, a ring of counters on the host. The device is set
+    // explicitly: this runs on a pipeline worker thread, not the one that built the handler, and the
+    // allocation must land on dev_id.
     if (this->d_ctr == nullptr)
     {
         HIP_CHECK(hipSetDevice(this->dev_id));
         HIP_CHECK(hipMalloc(&this->d_ctr, 2 * sizeof(uint32_t)));
-        HIP_CHECK(hipHostMalloc(&this->h_ctr, 2 * sizeof(uint32_t)));
+        HIP_CHECK(hipHostMalloc(&this->h_ctr, N_COUNTERS * 2 * sizeof(uint32_t)));
     }
 
     /* One counter value per launch, claimed atomically: this is the whole "state" of the
@@ -148,11 +149,12 @@ sp_hip::Hip_channel_prng::add_noise(const float* d_x,
 
     // Refresh the device copy on the task's stream, so stream order puts it before the kernel. That
     // holds even when the launch below is deferred into a fused run (Device/Gpu_batch.hpp): the run
-    // is flushed on this same stream, after this copy. Overwriting h_ctr here is safe because the
-    // previous frame's copy completed before its synchronize() -- or its run's flush -- returned.
-    this->h_ctr[0] = (uint32_t)(counter & 0xFFFFFFFFull);
-    this->h_ctr[1] = (uint32_t)(counter >> 32);
-    HIP_CHECK(hipMemcpyAsync(this->d_ctr, this->h_ctr, 2 * sizeof(uint32_t), hipMemcpyHostToDevice,
+    // is flushed on this same stream, after this copy. Each launch uses its own counter of the ring:
+    // in an asynchronous stage, the copies of the previous frames may still be waiting on the stream.
+    uint32_t* const host_ctr = this->h_ctr + 2 * (size_t)(counter % N_COUNTERS);
+    host_ctr[0] = (uint32_t)(counter & 0xFFFFFFFFull);
+    host_ctr[1] = (uint32_t)(counter >> 32);
+    HIP_CHECK(hipMemcpyAsync(this->d_ctr, host_ctr, 2 * sizeof(uint32_t), hipMemcpyHostToDevice,
                              native_stream));
 
     // --dec-profile / SPU_LDPC_PROFILE. The timing launch_profiled() records covers the same
